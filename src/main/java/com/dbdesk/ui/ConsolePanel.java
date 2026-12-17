@@ -1,0 +1,1492 @@
+package com.dbdesk.ui;
+
+import com.dbdesk.core.AppPaths;
+import com.dbdesk.core.ColumnInfo;
+import com.dbdesk.core.CommentResolver;
+import com.dbdesk.core.ConnectionInfo;
+import com.dbdesk.core.DbType;
+import com.dbdesk.core.DriverRegistry;
+import com.dbdesk.core.History;
+import com.dbdesk.core.MetaService;
+import com.dbdesk.core.ResultData;
+import com.dbdesk.core.Settings;
+import com.dbdesk.core.SqlSplitter;
+import com.dbdesk.core.SqlTables;
+import com.dbdesk.core.TableInfo;
+import org.fife.ui.autocomplete.AutoCompletion;
+import com.dbdesk.core.SqlFormatter;
+import org.fife.ui.rsyntaxtextarea.RSyntaxTextAreaEditorKit;
+import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
+import org.fife.ui.rtextarea.RTextScrollPane;
+import org.fife.ui.rtextarea.SearchContext;
+import org.fife.ui.rtextarea.SearchEngine;
+
+import javax.swing.BorderFactory;
+import javax.swing.JButton;
+import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
+import javax.swing.JLabel;
+import javax.swing.JMenuItem;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JPopupMenu;
+import javax.swing.JScrollPane;
+import javax.swing.JSplitPane;
+import javax.swing.JTabbedPane;
+import javax.swing.JTextField;
+import javax.swing.JTextPane;
+import javax.swing.JToolBar;
+import javax.swing.KeyStroke;
+import javax.swing.SwingUtilities;
+import javax.swing.Timer;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.DefaultHighlighter;
+import javax.swing.text.SimpleAttributeSet;
+import javax.swing.text.StyleConstants;
+import javax.swing.text.StyledDocument;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Component;
+import java.awt.FlowLayout;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.io.File;
+import java.io.IOException;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * SQL 콘솔: 에디터 + 결과 탭. 콘솔마다 자기 커넥션 하나를 가지며, 모든 DB 작업은 콘솔 전용 스레드 하나에서 순서대로 돈다.
+ */
+public class ConsolePanel extends JPanel {
+    final MainFrame frame;
+    /** 지금 쓰는 접속 (파일 콘솔에서는 도구 모음에서 바꿀 수 있다). */
+    volatile ConnectionInfo info;
+    volatile MetaService meta;
+    final int number;
+    private final Path file;
+    /** 사용자가 연 SQL 파일이면 true (아니면 접속별 임시 콘솔). */
+    final boolean fileConsole;
+    private java.nio.charset.Charset charset = StandardCharsets.UTF_8;
+    private boolean bom;
+    private boolean lineSepCRLF;
+    private JLabel connDot;
+    private final JComboBox<ConnectionInfo> connBox = new JComboBox<>();
+    private boolean connBoxUpdating;
+    private final JLabel prodLabel = new JLabel(" 운영 DB ");
+
+    final SqlEditor editor = new SqlEditor(20, 80);
+    private final JTabbedPane bottom = new JTabbedPane();
+    private final JTextPane log = new JTextPane();
+    private final ExecutorService exec;
+
+    private volatile Connection conn;
+    private volatile Statement running;
+    private volatile boolean busy;
+    private volatile boolean cancelRequested;
+    private volatile String schema;
+    private boolean autoCommit;
+    private volatile boolean txPending;
+    private boolean dirty;
+    private boolean schemaBoxUpdating;
+
+    private final JButton runBtn;
+    private final JButton scriptBtn;
+    private final JButton cancelBtn;
+    private final JButton commitBtn;
+    private final JButton rollbackBtn;
+    private final JCheckBox autoCommitBox = new JCheckBox("자동 커밋");
+    private final JComboBox<String> schemaBox = new JComboBox<>();
+    private final JLabel txLabel = new JLabel();
+    private final JLabel stateLabel = new JLabel();
+    private final JPanel findBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
+    private final JTextField findField = new JTextField(22);
+    private final JTextField replaceField = new JTextField(18);
+    private final JLabel replaceLabel = new JLabel("바꿀 말");
+    private final JButton replaceBtn = new JButton("바꾸기");
+    private final JButton replaceAllBtn = new JButton("모두 바꾸기");
+    private final javax.swing.JToggleButton columnBtn = new javax.swing.JToggleButton("열 편집");
+    private final List<Object[]> popupItems = new ArrayList<>(); // {JMenuItem, 기능 ID}
+    private final Runnable keymapListener = this::bindKeys;
+    private AutoCompletion autoCompletion;
+    private final List<ResultPanel> results = new ArrayList<>();
+    private final Timer autosave;
+
+    ConsolePanel(MainFrame frame, ConnectionInfo info, MetaService meta, int number) {
+        this(frame, info, meta, number, null);
+    }
+
+    /** sqlFile 이 있으면 그 파일을 여는 파일 콘솔. */
+    ConsolePanel(MainFrame frame, ConnectionInfo info, MetaService meta, int number, Path sqlFile) {
+        super(new BorderLayout());
+        this.frame = frame;
+        this.info = info;
+        this.meta = meta;
+        this.number = number;
+        this.autoCommit = info.autoCommit;
+        this.exec = Executors.newSingleThreadExecutor(Ui.threads("console-" + info.name));
+        this.fileConsole = sqlFile != null;
+        this.file = sqlFile != null ? sqlFile.toAbsolutePath().normalize()
+                : AppPaths.dataDir().resolve("consoles").resolve(info.id + "-" + number + ".sql");
+
+        // ---- 에디터
+        editor.setSyntaxEditingStyle(SyntaxConstants.SYNTAX_STYLE_SQL);
+        editor.setCodeFoldingEnabled(false);
+        editor.setAntiAliasingEnabled(true);
+        editor.setTabSize(4);
+        editor.setTabsEmulated(true);
+        editor.setMarkOccurrences(true);
+        editor.setBracketMatchingEnabled(true);
+        editor.setAnimateBracketMatching(false);
+        editor.setAutoIndentEnabled(true);
+        editor.setHighlightCurrentLine(true);
+        RTextScrollPane editorScroll = new RTextScrollPane(editor);
+        editorScroll.setLineNumbersEnabled(true);
+        Themes.styleEditor(editor);
+        editorScroll.setBorder(BorderFactory.createEmptyBorder());
+        loadFile();
+        editor.getDocument().addDocumentListener(new DocumentListener() {
+            public void insertUpdate(DocumentEvent e) { markDirty(); }
+            public void removeUpdate(DocumentEvent e) { markDirty(); }
+            public void changedUpdate(DocumentEvent e) { }
+        });
+
+        SqlCompletionProvider provider = new SqlCompletionProvider(this);
+        AutoCompletion ac = new AutoCompletion(provider);
+        ac.setAutoActivationEnabled(true);
+        ac.setAutoActivationDelay(300);
+        ac.setShowDescWindow(false);
+        ac.setAutoCompleteSingleChoices(false);
+        ac.setParameterAssistanceEnabled(false);
+        ac.install(editor);
+        autoCompletion = ac;
+
+        // ---- 찾기 줄
+        findField.putClientProperty("JTextField.placeholderText", "찾기 (Enter 다음, Shift+Enter 이전)");
+        replaceField.putClientProperty("JTextField.placeholderText", "바꿀 말 (Enter 바꾸기)");
+        findBar.add(new JLabel("찾기"));
+        findBar.add(findField);
+        JButton fnext = new JButton("다음");
+        JButton fprev = new JButton("이전");
+        JButton fclose = new JButton("닫기");
+        fnext.addActionListener(e -> find(true));
+        fprev.addActionListener(e -> find(false));
+        fclose.addActionListener(e -> hideFind());
+        replaceBtn.addActionListener(e -> replaceOne());
+        replaceAllBtn.addActionListener(e -> replaceAll());
+        replaceField.addActionListener(e -> replaceOne());
+        Ui.key(replaceField, "ESCAPE", "findClose", this::hideFind);
+        findBar.add(fnext);
+        findBar.add(fprev);
+        findBar.add(replaceLabel);
+        findBar.add(replaceField);
+        findBar.add(replaceBtn);
+        findBar.add(replaceAllBtn);
+        findBar.add(fclose);
+        setReplaceVisible(false);
+        findBar.setVisible(false);
+        findField.addActionListener(e -> find(true));
+        Ui.key(findField, "shift ENTER", "findPrev", () -> find(false));
+        Ui.key(findField, "ESCAPE", "findClose", this::hideFind);
+
+        JPanel editorPanel = new JPanel(new BorderLayout());
+        editorPanel.add(editorScroll, BorderLayout.CENTER);
+        editorPanel.add(findBar, BorderLayout.SOUTH);
+
+        // ---- 출력
+        log.setEditable(false);
+        log.setFont(Themes.editorFont().deriveFont((float) Math.max(11, Settings.editorFontSize - 1)));
+        bottom.addTab("출력", new JScrollPane(log));
+        bottom.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                tabPopup(e);
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                tabPopup(e);
+            }
+        });
+
+        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, editorPanel, bottom);
+        split.setResizeWeight(0.45);
+        split.setDividerLocation(0.45);
+        split.setBorder(BorderFactory.createEmptyBorder());
+        SwingUtilities.invokeLater(() -> split.setDividerLocation(0.45));
+
+        // ---- 도구 모음
+        runBtn = Ui.button("실행", Icons.RUN, "커서 위치 문장 또는 선택 영역 실행 (Ctrl+Enter)", this::runCurrent);
+        scriptBtn = Ui.button("전체 실행", Icons.RUN_ALL, "스크립트 전체 또는 선택 영역을 차례로 실행 (Ctrl+Shift+Enter, Alt+X)", this::runScript);
+        cancelBtn = Ui.button("취소", Icons.STOP, "실행 중인 쿼리 취소", this::cancel);
+        commitBtn = Ui.button("커밋", Icons.COMMIT, "커밋", () -> endTx(true));
+        rollbackBtn = Ui.button("롤백", Icons.ROLLBACK, "롤백", () -> endTx(false));
+        autoCommitBox.setSelected(autoCommit);
+        autoCommitBox.setFocusable(false);
+        autoCommitBox.addActionListener(e -> toggleAutoCommit());
+        schemaBox.setPrototypeDisplayValue("XXXXXXXXXXXXXXXXXX");
+        schemaBox.setMaximumSize(schemaBox.getPreferredSize());
+        schemaBox.setToolTipText("이 콘솔의 현재 스키마");
+        schemaBox.setFocusable(false);
+        schemaBox.addActionListener(e -> schemaSelected());
+
+        JToolBar tb = new JToolBar();
+        tb.setFloatable(false);
+        tb.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+        setupConnBox();
+        tb.add(new JLabel(Icons.dot(Icons.dbColor(info.type))));
+        tb.add(connBox);
+        tb.addSeparator();
+        tb.add(runBtn);
+        tb.add(scriptBtn);
+        tb.add(cancelBtn);
+        tb.addSeparator();
+        tb.add(autoCommitBox);
+        tb.add(commitBtn);
+        tb.add(rollbackBtn);
+        tb.add(txLabel);
+        tb.addSeparator();
+        tb.add(new JLabel("스키마 "));
+        tb.add(schemaBox);
+        tb.addSeparator();
+        tb.add(Ui.button("", Icons.HISTORY, "실행 기록", () -> HistoryDialog.show(frame, this)));
+        tb.addSeparator();
+        columnBtn.setFocusable(false);
+        columnBtn.addActionListener(e -> {
+            editor.setColumnMode(columnBtn.isSelected());
+            editor.requestFocusInWindow();
+        });
+        editor.setModeListener(() -> columnBtn.setSelected(editor.isColumnMode()));
+        tb.add(columnBtn);
+        tb.add(javax.swing.Box.createHorizontalGlue());
+        prodLabel.setOpaque(true);
+        prodLabel.setBackground(Ui.danger());
+        prodLabel.setForeground(Color.WHITE);
+        tb.add(prodLabel);
+        tb.add(javax.swing.Box.createHorizontalStrut(8));
+        tb.add(stateLabel);
+        connDot = (JLabel) tb.getComponent(0);
+
+        add(tb, BorderLayout.NORTH);
+        add(split, BorderLayout.CENTER);
+        updateConnVisuals();
+
+        // ---- 단축키 (설정에서 바꿀 수 있음)
+        buildPopup();
+        bindKeys();
+        Keymap.addListener(keymapListener);
+        autosave = new Timer(20_000, e -> {
+            if (dirty) saveFile();
+        });
+        autosave.start();
+
+        updateButtons();
+        setState("연결 안 됨");
+        log((fileConsole ? "파일 열림: " + file + "  [" + charset.name() + "]\n           접속: " : "콘솔 준비: ")
+                + info.name + "  (" + info.jdbcUrl() + ")", null);
+        log(Keymap.display(Keymap.RUN) + " 현재 문장 실행 · " + Keymap.display(Keymap.RUN_SCRIPT) + " 전체 실행 · "
+                + Keymap.display(Keymap.COMPLETE) + " 자동완성 · Alt+드래그 열 편집 · 단축키 변경: 설정", Ui.gray());
+        loadSchemas();
+    }
+
+    /** 단축키를 (다시) 건다. 설정에서 단축키를 바꾸면 다시 불린다. */
+    private void bindKeys() {
+        Map<String, Runnable> ed = new LinkedHashMap<>();
+        ed.put(Keymap.COMPLETE, () -> {
+            javax.swing.Action a = editor.getActionMap().get("AutoComplete");
+            if (a != null) a.actionPerformed(new java.awt.event.ActionEvent(editor, 0, null));
+        });
+        ed.put(Keymap.FORMAT, this::formatSql);
+        ed.put(Keymap.COMMENT, () -> rstaAction(RSyntaxTextAreaEditorKit.rstaToggleCommentAction));
+        ed.put(Keymap.UPPER, () -> changeCase(true));
+        ed.put(Keymap.LOWER, () -> changeCase(false));
+        ed.put(Keymap.DUP_LINE, editor::duplicateLines);
+        ed.put(Keymap.DEL_LINE, editor::deleteLines);
+        ed.put(Keymap.MOVE_UP, () -> editor.moveLines(-1));
+        ed.put(Keymap.MOVE_DOWN, () -> editor.moveLines(1));
+        ed.put(Keymap.SELECT_STMT, this::selectStatement);
+        ed.put(Keymap.INFO, this::showObjectInfo);
+        ed.put(Keymap.COL_MODE, editor::toggleColumnMode);
+        ed.put(Keymap.COL_UP, () -> editor.extendBlock(-1, 0));
+        ed.put(Keymap.COL_DOWN, () -> editor.extendBlock(1, 0));
+        ed.put(Keymap.COL_LEFT, () -> editor.extendBlock(0, -1));
+        ed.put(Keymap.COL_RIGHT, () -> editor.extendBlock(0, 1));
+        ed.put(Keymap.FIND, () -> showFind(false));
+        ed.put(Keymap.REPLACE, () -> showFind(true));
+        ed.put(Keymap.FIND_NEXT, () -> find(true));
+        ed.put(Keymap.FIND_PREV, () -> find(false));
+        ed.put(Keymap.GOTO_LINE, this::gotoLine);
+        // 전체 창 단축키도 에디터에 걸어, 에디터 기본 키(예: Ctrl+H)보다 먼저 처리되게 한다
+        for (Keymap.Def d : Keymap.defs()) {
+            if (d.scope == Keymap.Scope.GLOBAL) ed.put(d.id, () -> frame.runGlobal(d.id));
+        }
+
+        // 콘솔 어디서나 (결과 그리드에 포커스가 있어도)
+        Map<String, Runnable> panel = new LinkedHashMap<>();
+        panel.put(Keymap.RUN, this::runCurrent);
+        panel.put(Keymap.RUN_SCRIPT, this::runScript);
+        panel.put(Keymap.EXPLAIN, this::explain);
+        panel.put(Keymap.CANCEL, () -> {
+            if (busy) cancel();
+            else if (findBar.isVisible()) hideFind();
+        });
+        panel.put(Keymap.COMMIT, () -> {
+            if (!autoCommit) endTx(true);
+        });
+        panel.put(Keymap.ROLLBACK, () -> {
+            if (!autoCommit) endTx(false);
+        });
+        panel.put(Keymap.SAVE, () -> {
+            saveFile();
+            frame.status("콘솔 저장됨: " + file);
+        });
+        Keymap.bind(this, WHEN_ANCESTOR_OF_FOCUSED_COMPONENT, panel);
+        // 에디터 기본 키(RSyntaxTextArea)보다 앞서도록 에디터에도 직접 건다
+        ed.putAll(panel);
+        Keymap.bind(editor, WHEN_FOCUSED, ed);
+
+        KeyStroke trigger = Keymap.get(Keymap.COMPLETE);
+        if (autoCompletion != null && trigger != null) autoCompletion.setTriggerKey(trigger);
+
+        runBtn.setToolTipText(tip("커서 위치 문장 또는 선택 영역 실행", Keymap.RUN));
+        scriptBtn.setToolTipText(tip("스크립트 전체 또는 선택 영역을 차례로 실행", Keymap.RUN_SCRIPT));
+        cancelBtn.setToolTipText(tip("실행 중인 쿼리 취소", Keymap.CANCEL));
+        commitBtn.setToolTipText(tip("커밋", Keymap.COMMIT));
+        rollbackBtn.setToolTipText(tip("롤백", Keymap.ROLLBACK));
+        columnBtn.setToolTipText(tip("열(블록) 편집 모드: 끌어서 사각형 선택, 여러 줄에 한 번에 입력. Alt+드래그는 언제나 열 선택", Keymap.COL_MODE));
+        for (Object[] pi : popupItems) ((JMenuItem) pi[0]).setAccelerator(Keymap.get((String) pi[1]));
+    }
+
+    private static String tip(String text, String id) {
+        String k = Keymap.display(id);
+        return k.isEmpty() ? text : text + " (" + k + ")";
+    }
+
+    private void rstaAction(String name) {
+        javax.swing.Action a = editor.getActionMap().get(name);
+        if (a != null) a.actionPerformed(new java.awt.event.ActionEvent(editor, java.awt.event.ActionEvent.ACTION_PERFORMED, null));
+    }
+
+    /** 에디터 오른쪽 클릭 메뉴 앞에 실행/편집 항목을 붙인다. */
+    private void buildPopup() {
+        JPopupMenu pm = editor.getPopupMenu();
+        if (pm == null) return;
+        Object[][] items = {
+                {"실행", Keymap.RUN, (Runnable) this::runCurrent},
+                {"전체 실행", Keymap.RUN_SCRIPT, (Runnable) this::runScript},
+                {"실행 계획", Keymap.EXPLAIN, (Runnable) this::explain},
+                {null, null, null},
+                {"SQL 정렬", Keymap.FORMAT, (Runnable) this::formatSql},
+                {"테이블/컬럼 정보", Keymap.INFO, (Runnable) this::showObjectInfo},
+                {"현재 문장 선택", Keymap.SELECT_STMT, (Runnable) this::selectStatement},
+                {"줄 복제", Keymap.DUP_LINE, (Runnable) editor::duplicateLines},
+                {"줄 삭제", Keymap.DEL_LINE, (Runnable) editor::deleteLines},
+                {"열 편집 모드", Keymap.COL_MODE, (Runnable) editor::toggleColumnMode},
+                {null, null, null},
+        };
+        int pos = 0;
+        for (Object[] it : items) {
+            if (it[0] == null) {
+                pm.insert(new javax.swing.JPopupMenu.Separator(), pos++);
+                continue;
+            }
+            JMenuItem mi = new JMenuItem((String) it[0]);
+            Runnable r = (Runnable) it[2];
+            mi.addActionListener(e -> r.run());
+            pm.insert(mi, pos++);
+            popupItems.add(new Object[]{mi, it[1]});
+        }
+    }
+
+    // ------------------------------------------------------------------ 편집 기능
+
+    /** 선택 영역(없으면 현재 문장)을 정렬한다. */
+    private void formatSql() {
+        editor.exitBlock();
+        int a;
+        int b;
+        String sel = editor.getSelectedText();
+        if (sel != null && !sel.isBlank()) {
+            a = editor.getSelectionStart();
+            b = editor.getSelectionEnd();
+        } else {
+            String text = editor.getText();
+            SqlSplitter.Stmt s = SqlSplitter.at(SqlSplitter.split(text, info.type, Settings.blankLineDelimiter), text, editor.getCaretPosition());
+            if (s == null || s.start < 0) {
+                frame.status("정렬할 SQL 이 없습니다.");
+                return;
+            }
+            a = s.start;
+            b = s.end;
+        }
+        String src = editor.getText().substring(a, b);
+        String out = SqlFormatter.format(src, info.type);
+        // 앞뒤 공백/세미콜론은 원래대로
+        String lead = src.substring(0, src.length() - src.replaceAll("^\\s+", "").length());
+        String trail = src.substring(src.replaceAll("\\s+$", "").length());
+        out = lead + out + trail;
+        if (out.equals(src)) return;
+        editor.beginAtomicEdit();
+        try {
+            editor.replaceRange(out, a, b);
+        } finally {
+            editor.endAtomicEdit();
+        }
+        editor.select(a + lead.length(), a + out.length() - trail.length());
+    }
+
+    private void selectStatement() {
+        editor.exitBlock();
+        String text = editor.getText();
+        SqlSplitter.Stmt s = SqlSplitter.at(SqlSplitter.split(text, info.type, Settings.blankLineDelimiter), text, editor.getCaretPosition());
+        if (s != null && s.start >= 0) editor.select(s.start, s.end);
+    }
+
+    private void gotoLine() {
+        int n = editor.getLineCount();
+        String v = JOptionPane.showInputDialog(this, "줄 번호 (1 - " + n + ")", "줄로 이동", JOptionPane.PLAIN_MESSAGE);
+        if (v == null) return;
+        try {
+            int line = Math.max(1, Math.min(n, Integer.parseInt(v.trim()))) - 1;
+            editor.setCaretPosition(editor.getLineStartOffset(line));
+            editor.requestFocusInWindow();
+        } catch (NumberFormatException | BadLocationException ignored) {
+            // 무시
+        }
+    }
+
+    /** 현재 문장(또는 선택 영역)의 실행 계획. */
+    void explain() {
+        String text = editor.getText();
+        String sel = editor.getSelectedText();
+        String sql;
+        if (sel != null && !sel.isBlank()) {
+            List<SqlSplitter.Stmt> l = SqlSplitter.split(sel, info.type, Settings.blankLineDelimiter);
+            sql = l.isEmpty() ? "" : l.get(0).sql;
+        } else {
+            SqlSplitter.Stmt s = SqlSplitter.at(SqlSplitter.split(text, info.type, Settings.blankLineDelimiter), text, editor.getCaretPosition());
+            sql = s == null ? "" : s.sql;
+        }
+        if (sql.isBlank()) {
+            frame.status("실행 계획을 볼 SQL 이 없습니다.");
+            return;
+        }
+        String w = SqlTables.firstWord(sql);
+        if (w.equals("EXPLAIN")) {
+            runSql(sql, "실행 계획");
+            return;
+        }
+        List<SqlSplitter.Stmt> stmts = new ArrayList<>();
+        if (info.type == DbType.ORACLE) {
+            stmts.add(new SqlSplitter.Stmt(-1, -1, "EXPLAIN PLAN FOR " + sql));
+            stmts.add(new SqlSplitter.Stmt(-1, -1, "SELECT PLAN_TABLE_OUTPUT AS \"실행 계획\" FROM TABLE(DBMS_XPLAN.DISPLAY())"));
+        } else {
+            stmts.add(new SqlSplitter.Stmt(-1, -1, "EXPLAIN " + sql));
+        }
+        execute(stmts, "실행 계획");
+    }
+
+    // ------------------------------------------------------------------ 파일
+
+    private void loadFile() {
+        try {
+            if (Files.exists(file)) {
+                byte[] b = Files.readAllBytes(file);
+                String txt = decode(b);
+                lineSepCRLF = txt.contains("\r\n");
+                editor.setText(txt.replace("\r\n", "\n"));
+                editor.setCaretPosition(0);
+            }
+        } catch (IOException e) {
+            if (fileConsole) log("파일을 읽지 못했습니다: " + e.getMessage(), Ui.danger());
+        }
+        editor.discardAllEdits();
+        dirty = false;
+    }
+
+    /** UTF-8(BOM 포함)로 읽고, UTF-8 이 아니면 MS949(EUC-KR) 로 읽는다. 저장할 때 같은 방식으로 쓴다. */
+    private String decode(byte[] b) {
+        int off = 0;
+        if (b.length >= 3 && (b[0] & 0xFF) == 0xEF && (b[1] & 0xFF) == 0xBB && (b[2] & 0xFF) == 0xBF) {
+            bom = true;
+            off = 3;
+        }
+        try {
+            String s = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(b, off, b.length - off)).toString();
+            charset = StandardCharsets.UTF_8;
+            return s;
+        } catch (java.nio.charset.CharacterCodingException e) {
+            java.nio.charset.Charset ms949;
+            try {
+                ms949 = java.nio.charset.Charset.forName("MS949");
+            } catch (Exception ex) {
+                ms949 = java.nio.charset.Charset.forName("EUC-KR");
+            }
+            charset = ms949;
+            bom = false;
+            return new String(b, ms949);
+        }
+    }
+
+    void saveFile() {
+        if (fileConsole && !dirty) return; // 사용자 파일은 바뀐 게 없으면 건드리지 않는다
+        try {
+            Files.createDirectories(file.getParent());
+            String text = editor.getText();
+            if (fileConsole && lineSepCRLF) text = text.replace("\r\n", "\n").replace("\n", "\r\n");
+            byte[] body = text.getBytes(charset);
+            if (bom) {
+                byte[] all = new byte[body.length + 3];
+                all[0] = (byte) 0xEF;
+                all[1] = (byte) 0xBB;
+                all[2] = (byte) 0xBF;
+                System.arraycopy(body, 0, all, 3, body.length);
+                body = all;
+            }
+            Files.write(file, body);
+            dirty = false;
+            if (fileConsole) frame.updateConsoleTab(this);
+        } catch (IOException e) {
+            frame.status("저장 실패: " + e.getMessage());
+        }
+    }
+
+    Path file() {
+        return file;
+    }
+
+    private void markDirty() {
+        if (dirty) return;
+        dirty = true;
+        if (fileConsole) frame.updateConsoleTab(this);
+    }
+
+    // ------------------------------------------------------------------ 접속 고르기
+
+    private void setupConnBox() {
+        connBox.setFocusable(false);
+        connBox.setToolTipText("이 콘솔에서 실행할 접속 (바꾸면 새 접속으로 실행합니다)");
+        connBox.setRenderer(new javax.swing.DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(javax.swing.JList<?> l, Object v, int i, boolean sel, boolean focus) {
+                super.getListCellRendererComponent(l, v, i, sel, focus);
+                if (v instanceof ConnectionInfo) {
+                    ConnectionInfo c = (ConnectionInfo) v;
+                    setText((c.folder.isEmpty() ? "" : c.folder + " / ") + c.name);
+                    setIcon(Icons.dot(c.production ? Ui.danger() : Icons.dbColor(c.type)));
+                }
+                return this;
+            }
+        });
+        refillConnBox();
+        connBox.addPopupMenuListener(new javax.swing.event.PopupMenuListener() {
+            public void popupMenuWillBecomeVisible(javax.swing.event.PopupMenuEvent e) {
+                refillConnBox();
+            }
+            public void popupMenuWillBecomeInvisible(javax.swing.event.PopupMenuEvent e) { }
+            public void popupMenuCanceled(javax.swing.event.PopupMenuEvent e) { }
+        });
+        connBox.addActionListener(e -> {
+            if (connBoxUpdating) return;
+            Object sel = connBox.getSelectedItem();
+            if (sel instanceof ConnectionInfo && !((ConnectionInfo) sel).id.equals(info.id)) switchConnection((ConnectionInfo) sel);
+        });
+    }
+
+    private void refillConnBox() {
+        connBoxUpdating = true;
+        try {
+            connBox.removeAllItems();
+            ConnectionInfo selected = null;
+            for (ConnectionInfo c : frame.connections()) {
+                connBox.addItem(c);
+                if (c.id.equals(info.id)) selected = c;
+            }
+            if (selected == null) {
+                connBox.addItem(info);
+                selected = info;
+            }
+            connBox.setSelectedItem(selected);
+            java.awt.Dimension d = connBox.getPreferredSize();
+            connBox.setMaximumSize(new java.awt.Dimension(Math.min(320, Math.max(140, d.width)), d.height));
+        } finally {
+            connBoxUpdating = false;
+        }
+    }
+
+    private void updateConnVisuals() {
+        prodLabel.setVisible(info.production);
+        setBorder(info.production ? BorderFactory.createMatteBorder(2, 2, 2, 2, Ui.danger()) : null);
+        if (connDot != null) connDot.setIcon(Icons.dot(info.production ? Ui.danger() : Icons.dbColor(info.type)));
+    }
+
+    /** 이 콘솔의 접속을 바꾼다. 진행 중인 트랜잭션은 먼저 마무리한다. */
+    void switchConnection(ConnectionInfo ci) {
+        if (busy) {
+            frame.status("실행 중에는 접속을 바꿀 수 없습니다.");
+            refillConnBox();
+            return;
+        }
+        if (!canClose()) {
+            refillConnBox();
+            return;
+        }
+        ConnectionInfo old = info;
+        for (ResultPanel rp : new ArrayList<>(results)) {
+            results.remove(rp);
+            bottom.remove(rp);
+            exec.submit(rp.data::closeCursor);
+        }
+        exec.submit(this::closeConnection);
+        info = ci;
+        meta = frame.meta(ci);
+        schema = null;
+        autoCommit = ci.autoCommit;
+        autoCommitBox.setSelected(autoCommit);
+        txPending = false;
+        fillSchemaBox(new ArrayList<>(), null);
+        refillConnBox();
+        updateConnVisuals();
+        updateButtons();
+        log("접속 변경: " + old.name + " → " + ci.name + "  (" + ci.jdbcUrl() + ")", null);
+        loadSchemas();
+        frame.updateConsoleTab(this);
+        frame.refreshTree(old);
+        editor.requestFocusInWindow();
+    }
+
+    boolean isDirty() {
+        return dirty;
+    }
+
+    // ------------------------------------------------------------------ 스키마 / 자동완성 데이터
+
+    String currentSchema() {
+        String s = schema;
+        if (s != null && !s.isEmpty()) return s;
+        Object sel = schemaBox.getSelectedItem();
+        return sel == null ? "" : sel.toString();
+    }
+
+    private void loadSchemas() {
+        if (info.needsPasswordPrompt()) return; // 첫 실행 때 비밀번호를 받은 뒤 불러온다
+        Ui.bg(() -> {
+            String cur = meta.currentSchema();
+            List<String> list = meta.schemas();
+            String target = schema != null ? schema : (info.defaultSchema.isBlank() ? cur : info.defaultSchema);
+            try {
+                meta.tables(target); // 자동완성용 미리 읽기
+            } catch (SQLException ignored) {
+                // 무시
+            }
+            return new Object[]{list, target};
+        }, r -> {
+            @SuppressWarnings("unchecked") List<String> list = (List<String>) r[0];
+            fillSchemaBox(list, (String) r[1]);
+        }, err -> log("스키마 목록을 읽지 못했습니다: " + Ui.message(err), Ui.danger()));
+    }
+
+    private void fillSchemaBox(List<String> list, String selected) {
+        schemaBoxUpdating = true;
+        schemaBox.removeAllItems();
+        for (String s : list) schemaBox.addItem(s);
+        if (selected != null && !list.contains(selected)) schemaBox.addItem(selected);
+        schemaBox.setSelectedItem(selected);
+        schemaBoxUpdating = false;
+    }
+
+    private void selectSchemaInBox(String s) {
+        schemaBoxUpdating = true;
+        if (s != null) {
+            boolean found = false;
+            for (int i = 0; i < schemaBox.getItemCount(); i++) if (s.equals(schemaBox.getItemAt(i))) found = true;
+            if (!found) schemaBox.addItem(s);
+            schemaBox.setSelectedItem(s);
+        }
+        schemaBoxUpdating = false;
+    }
+
+    private void schemaSelected() {
+        if (schemaBoxUpdating) return;
+        String s = (String) schemaBox.getSelectedItem();
+        if (s == null || s.equals(schema)) return;
+        if (busy) {
+            selectSchemaInBox(schema);
+            return;
+        }
+        exec.submit(() -> {
+            try {
+                if (conn != null) info.type.applySchema(conn, s);
+                schema = s;
+                log("스키마 변경: " + s, null);
+            } catch (SQLException e) {
+                log("스키마 변경 실패: " + Ui.message(e), Ui.danger());
+                SwingUtilities.invokeLater(() -> selectSchemaInBox(schema));
+            }
+        });
+        Ui.bg(() -> meta.tables(s), t -> { }, null);
+    }
+
+    /** 자동완성: 캐시된 테이블 목록 (없으면 백그라운드로 읽기 시작). */
+    List<TableInfo> tablesFor(String s) {
+        if (s == null || s.isEmpty()) return Collections.emptyList();
+        List<TableInfo> l = meta.cachedTables(s);
+        if (l.isEmpty() && !info.needsPasswordPrompt()) Ui.bg(() -> meta.tables(s), t -> { }, null);
+        return l;
+    }
+
+    /** 자동완성: 테이블 목록. 캐시에 없으면 최대 2초 기다린다. */
+    List<TableInfo> tablesWait(String s) {
+        if (s == null || s.isEmpty() || info.needsPasswordPrompt()) return Collections.emptyList();
+        List<TableInfo> l = meta.cachedTables(s);
+        if (!l.isEmpty()) return l;
+        Future<List<TableInfo>> f = Ui.BG.submit(() -> meta.tables(s));
+        try {
+            return f.get(2000, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    /** 자동완성: 스키마 이름 목록 (처음 한 번만 DB 에서 읽고 이후는 캐시). */
+    List<String> schemaNames() {
+        if (info.needsPasswordPrompt()) return Collections.emptyList();
+        Future<List<String>> f = Ui.BG.submit(meta::schemas);
+        try {
+            return f.get(2000, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    /** 자동완성: 컬럼 목록. 캐시에 없으면 최대 1.5초 기다린다. */
+    List<ColumnInfo> columnsFor(String s, String table) {
+        if (s == null || table == null || info.needsPasswordPrompt()) return Collections.emptyList();
+        List<ColumnInfo> c = meta.cachedColumns(s, table);
+        if (c != null) return c;
+        Future<List<ColumnInfo>> f = Ui.BG.submit(() -> meta.columns(s, table));
+        try {
+            return f.get(1500, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    /** 커서 위치 문장의 텍스트 (자동완성 문맥). */
+    /** F2: 커서 위치의 테이블/컬럼 정보 창. */
+    void showObjectInfo() {
+        List<String> parts = ObjectInfoPopup.identAt(editor.getText(), editor.getCaretPosition());
+        if (parts.isEmpty()) {
+            frame.status("커서를 테이블이나 컬럼 이름 위에 두고 누르세요.");
+            return;
+        }
+        if (!Ui.ensurePassword(frame, info)) return;
+        MetaService m = meta;
+        DbType db = info.type;
+        String cur = currentSchema();
+        List<SqlTables.TableRef> refs = SqlTables.extract(currentStatementText(), db);
+        String name = String.join(".", parts);
+        frame.status(name + " 정보 읽는 중 ...");
+        Ui.bg(() -> ObjectInfoPopup.resolve(m, db, cur, refs, parts), found -> {
+            if (found == null) {
+                frame.status(name + " 에 해당하는 테이블/컬럼을 찾지 못했습니다. (스키마: " + cur + ")");
+                return;
+            }
+            frame.status(" ");
+            ObjectInfoPopup.show(this, editor, found);
+        }, err -> frame.status("정보 조회 실패: " + Ui.message(err)));
+    }
+
+    String currentStatementText() {
+        String text = editor.getText();
+        List<SqlSplitter.Stmt> l = SqlSplitter.split(text, info.type, Settings.blankLineDelimiter);
+        SqlSplitter.Stmt s = SqlSplitter.at(l, text, editor.getCaretPosition());
+        return s == null ? "" : s.sql;
+    }
+
+    // ------------------------------------------------------------------ 실행
+
+    void runCurrent() {
+        String text = editor.getText();
+        String sel = editor.getSelectedText();
+        List<SqlSplitter.Stmt> stmts;
+        if (sel != null && !sel.isBlank()) {
+            stmts = shift(SqlSplitter.split(sel, info.type, Settings.blankLineDelimiter), editor.getSelectionStart());
+        } else {
+            SqlSplitter.Stmt s = SqlSplitter.at(SqlSplitter.split(text, info.type, Settings.blankLineDelimiter), text, editor.getCaretPosition());
+            stmts = s == null ? Collections.emptyList() : Collections.singletonList(s);
+        }
+        execute(stmts, null);
+    }
+
+    void runScript() {
+        String sel = editor.getSelectedText();
+        List<SqlSplitter.Stmt> stmts = sel != null && !sel.isBlank()
+                ? shift(SqlSplitter.split(sel, info.type, Settings.blankLineDelimiter), editor.getSelectionStart())
+                : SqlSplitter.split(editor.getText(), info.type, Settings.blankLineDelimiter);
+        execute(stmts, null);
+    }
+
+    /** 에디터 내용과 상관없이 SQL 실행 (테이블 데이터 보기 등). */
+    void runSql(String sql, String title) {
+        execute(Collections.singletonList(new SqlSplitter.Stmt(-1, -1, sql)), title);
+    }
+
+    private static List<SqlSplitter.Stmt> shift(List<SqlSplitter.Stmt> l, int off) {
+        List<SqlSplitter.Stmt> out = new ArrayList<>();
+        for (SqlSplitter.Stmt s : l) out.add(new SqlSplitter.Stmt(s.start + off, s.end + off, s.sql));
+        return out;
+    }
+
+    private boolean confirmSafety(List<SqlSplitter.Stmt> stmts) {
+        List<String> writes = new ArrayList<>();
+        List<String> unbounded = new ArrayList<>();
+        for (SqlSplitter.Stmt s : stmts) {
+            if (!DbType.isReadOnlySql(s.sql)) writes.add(s.sql);
+            if (SqlTables.isUnboundedWrite(s.sql, info.type)) unbounded.add(s.sql);
+        }
+        if (Settings.confirmNoWhere && !unbounded.isEmpty()) {
+            if (!Ui.confirm(this, "WHERE 없는 변경", "WHERE 절이 없는 UPDATE/DELETE 입니다. 테이블 전체가 바뀝니다.\n\n"
+                    + preview(unbounded) + "\n\n실행할까요?")) return false;
+        }
+        if (info.production && !writes.isEmpty()) {
+            return Ui.confirm(this, "운영 DB", "운영 DB [" + info.name + "] 에 변경 SQL " + writes.size() + "개를 실행합니다.\n\n"
+                    + preview(writes) + "\n\n실행할까요?");
+        }
+        return true;
+    }
+
+    private static String preview(List<String> sqls) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(5, sqls.size()); i++) {
+            String s = sqls.get(i).replaceAll("\\s+", " ");
+            sb.append(i > 0 ? "\n" : "").append("• ").append(s.length() > 90 ? s.substring(0, 90) + "…" : s);
+        }
+        if (sqls.size() > 5) sb.append("\n… 외 ").append(sqls.size() - 5).append("개");
+        return sb.toString();
+    }
+
+    private void execute(List<SqlSplitter.Stmt> stmts, String title) {
+        if (busy) {
+            frame.status("이전 실행이 끝나지 않았습니다. (취소: Esc)");
+            return;
+        }
+        if (stmts.isEmpty()) {
+            frame.status("실행할 SQL 이 없습니다.");
+            return;
+        }
+        if (!confirmSafety(stmts)) return;
+        boolean firstPassword = info.needsPasswordPrompt();
+        if (!Ui.ensurePassword(this, info)) return;
+        if (firstPassword) loadSchemas();
+        closeResults();
+        setBusy(true);
+        cancelRequested = false;
+        if (stmts.get(0).start >= 0) flash(stmts.get(0));
+        exec.submit(() -> doExecute(stmts, title));
+    }
+
+    private void doExecute(List<SqlSplitter.Stmt> stmts, String title) {
+        long total0 = System.currentTimeMillis();
+        int done = 0;
+        boolean error = false;
+        List<ResultPanel> created = new ArrayList<>();
+        ResultData lastOpen = null;
+        try {
+            ensureConnection();
+        } catch (SQLException e) {
+            log("접속 실패: " + Ui.message(e), Ui.danger());
+            finish(created, true, 0, total0);
+            return;
+        }
+        int resultNo = 0;
+        for (SqlSplitter.Stmt s : stmts) {
+            if (cancelRequested) break;
+            if (stmts.size() > 1 && s.start >= 0) SwingUtilities.invokeLater(() -> flash(s));
+            log("> " + oneLine(s.sql), Ui.gray());
+            long t0 = System.currentTimeMillis();
+            Statement st = null;
+            boolean keep = false;
+            String status = "OK";
+            try {
+                st = conn.createStatement();
+                running = st;
+                st.setFetchSize(Math.min(Settings.pageSize, 1000));
+                boolean pgBuffered = info.type == DbType.POSTGRESQL && conn.getAutoCommit();
+                if (pgBuffered) st.setMaxRows(100_000);
+                boolean isRs = st.execute(s.sql);
+                while (true) {
+                    if (isRs) {
+                        ResultData d = new ResultData(s.sql, info.type);
+                        d.read(st.getResultSet(), Settings.pageSize);
+                        d.elapsedMs = System.currentTimeMillis() - t0;
+                        if (pgBuffered && d.rows.size() + (d.hasMore ? 1 : 0) >= 100_000) d.truncated = true;
+                        if (lastOpen != null) lastOpen.closeCursor();
+                        if (d.cursorOpen()) {
+                            d.keep(st);
+                            keep = true;
+                            lastOpen = d;
+                        }
+                        resultNo++;
+                        String t = title != null ? title : resultTitle(s.sql, resultNo);
+                        status = d.rows.size() + (d.hasMore ? "+" : "") + "행";
+                        log(String.format("  %,d행%s · %d ms", d.rows.size(), d.hasMore ? " (더 있음)" : "", d.elapsedMs), Ui.okColor());
+                        SwingUtilities.invokeLater(() -> {
+                            ResultPanel rp = addResult(d, t);
+                            created.add(rp);
+                        });
+                        resolveComments(d);
+                        if (keep) break; // 커서를 열어 둔 결과가 있으면 다음 결과로 넘어가지 않는다
+                    } else {
+                        int uc = st.getUpdateCount();
+                        if (uc == -1) break;
+                        long ms = System.currentTimeMillis() - t0;
+                        status = uc + "행 처리";
+                        log(String.format("  %,d행 처리됨 · %d ms", uc, ms), Ui.okColor());
+                    }
+                    isRs = st.getMoreResults();
+                }
+                String w = SqlTables.firstWord(s.sql);
+                if (w.equals("COMMIT") || w.equals("ROLLBACK")) txPending = false;
+                else if (!autoCommit && !DbType.isReadOnlySql(s.sql)) txPending = true;
+                done++;
+            } catch (SQLException e) {
+                error = true;
+                status = "오류";
+                log("  오류: " + Ui.message(e), Ui.danger());
+                if (s.start >= 0) SwingUtilities.invokeLater(() -> {
+                    editor.select(s.start, s.end);
+                });
+                if (MetaService.isConnError(e)) {
+                    log("  연결이 끊어졌습니다. 다시 실행하면 새로 접속합니다." + (txPending ? " (진행 중이던 트랜잭션은 취소됨)" : ""), Ui.danger());
+                    closeConnection();
+                }
+            } finally {
+                running = null;
+                if (!keep && st != null) {
+                    try {
+                        st.close();
+                    } catch (SQLException ignored) {
+                        // 무시
+                    }
+                }
+                History.add(info.name, System.currentTimeMillis() - t0, status, s.sql);
+            }
+            if (error) break;
+        }
+        if (cancelRequested) log("취소되었습니다.", Ui.warn());
+        finish(created, error, done, total0);
+    }
+
+    private void finish(List<ResultPanel> created, boolean error, int done, long t0) {
+        long ms = System.currentTimeMillis() - t0;
+        SwingUtilities.invokeLater(() -> {
+            setBusy(false);
+            if (error || created.isEmpty()) bottom.setSelectedIndex(0);
+            else bottom.setSelectedComponent(created.get(0));
+            frame.status(info.name + ": 문장 " + done + "개 실행 · " + ms + " ms" + (error ? " · 오류" : ""));
+            frame.refreshTree(info); // 접속 표시 갱신
+        });
+    }
+
+    private static String oneLine(String sql) {
+        String s = sql.replaceAll("\\s+", " ").trim();
+        return s.length() > 200 ? s.substring(0, 200) + "…" : s;
+    }
+
+    private String resultTitle(String sql, int n) {
+        List<SqlTables.TableRef> refs = SqlTables.extract(sql, info.type);
+        String base = refs.isEmpty() ? "결과" : refs.get(0).name;
+        return n > 1 || refs.isEmpty() ? base + " " + n : base;
+    }
+
+    private void resolveComments(ResultData d) {
+        String sc = schema;
+        Ui.bg(() -> {
+            CommentResolver.resolve(meta, d, sc);
+            return d;
+        }, x -> {
+            for (ResultPanel rp : results) if (rp.data == d) rp.commentsReady();
+        }, null);
+    }
+
+    private void ensureConnection() throws SQLException {
+        if (conn != null) {
+            try {
+                if (!conn.isClosed()) return;
+            } catch (SQLException ignored) {
+                // 다시 접속
+            }
+            conn = null;
+        }
+        log("접속 중 ...", Ui.gray());
+        setState("접속 중 ...");
+        Connection c = DriverRegistry.connect(info);
+        try {
+            c.setAutoCommit(autoCommit);
+            String target = schema != null ? schema : info.defaultSchema;
+            if (target != null && !target.isBlank()) info.type.applySchema(c, target);
+            try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(info.type.currentSchemaSql())) {
+                schema = rs.next() ? rs.getString(1) : target;
+            }
+        } catch (SQLException e) {
+            c.close();
+            setState("연결 안 됨");
+            throw e;
+        }
+        conn = c;
+        String s = schema;
+        log("접속됨 (" + c.getMetaData().getDatabaseProductName() + " " + c.getMetaData().getDatabaseProductVersion()
+                + (s == null ? "" : ", 스키마 " + s) + ")", null);
+        setState("연결됨");
+        SwingUtilities.invokeLater(() -> selectSchemaInBox(s));
+    }
+
+    private void closeConnection() {
+        Connection c = conn;
+        conn = null;
+        txPending = false;
+        if (c != null) {
+            try {
+                c.close();
+            } catch (SQLException ignored) {
+                // 무시
+            }
+        }
+        setState("연결 안 됨");
+    }
+
+    boolean isConnected() {
+        return conn != null;
+    }
+
+    void cancel() {
+        cancelRequested = true;
+        Statement s = running;
+        if (s == null) return;
+        log("취소 요청 ...", Ui.warn());
+        new Thread(() -> {
+            try {
+                s.cancel();
+            } catch (SQLException e) {
+                log("취소 실패: " + Ui.message(e), Ui.danger());
+            }
+        }, "cancel").start();
+    }
+
+    // ------------------------------------------------------------------ 결과 탭
+
+    private ResultPanel addResult(ResultData d, String title) {
+        ResultPanel rp = new ResultPanel(this, d, title);
+        results.add(rp);
+        bottom.addTab(title, Icons.TABLE, rp, d.sql.length() > 300 ? d.sql.substring(0, 300) + "…" : d.sql);
+        return rp;
+    }
+
+    /** 고정하지 않은 결과 탭을 닫는다 (커서는 실행 스레드에서 닫음). */
+    private void closeResults() {
+        for (ResultPanel rp : new ArrayList<>(results)) {
+            if (rp.pinned) continue;
+            results.remove(rp);
+            bottom.remove(rp);
+            exec.submit(rp.data::closeCursor);
+        }
+    }
+
+    private void tabPopup(MouseEvent e) {
+        if (!e.isPopupTrigger()) return;
+        int i = bottom.indexAtLocation(e.getX(), e.getY());
+        if (i <= 0) return;
+        Component c = bottom.getComponentAt(i);
+        if (!(c instanceof ResultPanel)) return;
+        ResultPanel rp = (ResultPanel) c;
+        JPopupMenu m = new JPopupMenu();
+        JMenuItem pin = new JMenuItem(rp.pinned ? "고정 해제" : "고정 (다음 실행 때 닫지 않음)");
+        pin.addActionListener(a -> {
+            rp.pinned = !rp.pinned;
+            bottom.setTitleAt(bottom.indexOfComponent(rp), (rp.pinned ? "[고정] " : "") + rp.title);
+        });
+        JMenuItem close = new JMenuItem("닫기");
+        close.addActionListener(a -> {
+            results.remove(rp);
+            bottom.remove(rp);
+            exec.submit(rp.data::closeCursor);
+        });
+        JMenuItem sql = new JMenuItem("SQL 보기");
+        sql.addActionListener(a -> TextViewDialog.show(this, rp.title, rp.data.sql, true, this::insertText));
+        m.add(pin);
+        m.add(sql);
+        m.add(close);
+        m.show(bottom, e.getX(), e.getY());
+    }
+
+    void fetchMore(ResultPanel rp, int n) {
+        if (busy) return;
+        if (!rp.data.cursorOpen()) {
+            frame.status("커서가 닫혔습니다. 다시 실행하세요.");
+            return;
+        }
+        setBusy(true);
+        exec.submit(() -> {
+            try {
+                long t0 = System.currentTimeMillis();
+                int k = rp.data.fetch(n);
+                long ms = System.currentTimeMillis() - t0;
+                SwingUtilities.invokeLater(() -> {
+                    rp.rowsAdded(k);
+                    frame.status(String.format("%,d행 더 가져옴 · %d ms", k, ms));
+                });
+            } catch (SQLException e) {
+                log("가져오기 오류: " + Ui.message(e), Ui.danger());
+                rp.data.closeCursor();
+                SwingUtilities.invokeLater(rp::updateInfo);
+            } finally {
+                SwingUtilities.invokeLater(() -> setBusy(false));
+            }
+        });
+    }
+
+    /** 결과의 SQL 을 새 커넥션으로 다시 실행해 CSV 로 저장 (전체 행). */
+    void exportAll(ResultPanel rp) {
+        File f = rp.chooseCsv();
+        if (f == null) return;
+        AtomicBoolean stop = new AtomicBoolean();
+        Statement[] holder = new Statement[1];
+        JLabel msg = new JLabel("준비 중 ...");
+        JOptionPane pane = new JOptionPane(msg, JOptionPane.INFORMATION_MESSAGE, JOptionPane.DEFAULT_OPTION, null,
+                new Object[]{"중지"});
+        javax.swing.JDialog dlg = pane.createDialog(this, "CSV 저장 - " + f.getName());
+        dlg.setModal(false);
+        pane.addPropertyChangeListener(JOptionPane.VALUE_PROPERTY, e -> {
+            if (pane.getValue() != null && pane.getValue() != JOptionPane.UNINITIALIZED_VALUE) {
+                stop.set(true);
+                Statement s = holder[0];
+                if (s != null) new Thread(() -> {
+                    try {
+                        s.cancel();
+                    } catch (SQLException ignored) {
+                        // 무시
+                    }
+                }).start();
+            }
+        });
+        dlg.setVisible(true);
+        String sc = schema;
+        Ui.bg(() -> {
+            long count = 0;
+            try (Connection c = DriverRegistry.connect(info); Writer w = ResultPanel.csvWriter(f)) {
+                if (sc != null) info.type.applySchema(c, sc);
+                if (info.type == DbType.POSTGRESQL) c.setAutoCommit(false); // PG 는 트랜잭션 안에서만 스트리밍
+                try (Statement st = c.createStatement()) {
+                    holder[0] = st;
+                    st.setFetchSize(2000);
+                    try (ResultSet rs = st.executeQuery(rp.data.sql)) {
+                        ResultData d = new ResultData(rp.data.sql, info.type);
+                        d.readColumns(rs);
+                        ResultPanel.writeCsvHeader(w, d);
+                        int cn = d.cols.size();
+                        while (!stop.get() && rs.next()) {
+                            Object[] row = new Object[cn];
+                            for (int i = 0; i < cn; i++) row[i] = com.dbdesk.core.Values.read(rs, i + 1, d.cols.get(i).sqlType, info.type);
+                            ResultPanel.writeCsvRow(w, row);
+                            if (++count % 5000 == 0) {
+                                long n = count;
+                                SwingUtilities.invokeLater(() -> msg.setText(String.format("%,d행 저장 중 ...", n)));
+                            }
+                        }
+                    }
+                } finally {
+                    if (info.type == DbType.POSTGRESQL) c.rollback();
+                }
+            }
+            return count;
+        }, n -> {
+            dlg.dispose();
+            frame.status(f.getName() + (stop.get() ? " 저장 중지됨 (" : " 저장 완료 (") + String.format("%,d행)", n));
+            if (!stop.get()) JOptionPane.showMessageDialog(this, String.format("%,d행을 저장했습니다.\n%s", n, f));
+        }, err -> {
+            dlg.dispose();
+            if (!stop.get()) Ui.error(this, "CSV 저장 실패", err);
+        });
+    }
+
+    // ------------------------------------------------------------------ 트랜잭션
+
+    private void endTx(boolean commit) {
+        if (busy || conn == null) return;
+        setBusy(true);
+        exec.submit(() -> {
+            try {
+                if (commit) conn.commit(); else conn.rollback();
+                txPending = false;
+                log(commit ? "커밋 완료" : "롤백 완료", Ui.okColor());
+                History.add(info.name, 0, "OK", commit ? "COMMIT" : "ROLLBACK");
+            } catch (SQLException e) {
+                log((commit ? "커밋" : "롤백") + " 실패: " + Ui.message(e), Ui.danger());
+            } finally {
+                SwingUtilities.invokeLater(() -> setBusy(false));
+            }
+        });
+    }
+
+    private void toggleAutoCommit() {
+        boolean want = autoCommitBox.isSelected();
+        if (want == autoCommit) return;
+        if (busy) {
+            autoCommitBox.setSelected(autoCommit);
+            return;
+        }
+        Boolean commitFirst = null;
+        if (want && txPending) {
+            int r = JOptionPane.showOptionDialog(this, "진행 중인 트랜잭션이 있습니다. 자동 커밋으로 바꾸기 전에 어떻게 할까요?",
+                    "자동 커밋", JOptionPane.DEFAULT_OPTION, JOptionPane.QUESTION_MESSAGE, null,
+                    new Object[]{"커밋", "롤백", "취소"}, "취소");
+            if (r != 0 && r != 1) {
+                autoCommitBox.setSelected(autoCommit);
+                return;
+            }
+            commitFirst = r == 0;
+        }
+        autoCommit = want;
+        Boolean cf = commitFirst;
+        exec.submit(() -> {
+            try {
+                if (conn != null) {
+                    if (cf != null) {
+                        if (cf) conn.commit(); else conn.rollback();
+                    }
+                    conn.setAutoCommit(want);
+                }
+                txPending = false;
+                log(want ? "자동 커밋 켬" : "자동 커밋 끔 (커밋/롤백 버튼으로 마무리)", null);
+            } catch (SQLException e) {
+                log("자동 커밋 변경 실패: " + Ui.message(e), Ui.danger());
+            }
+            SwingUtilities.invokeLater(this::updateButtons);
+        });
+        updateButtons();
+    }
+
+    /** 닫아도 되는지 확인하고, 진행 중인 트랜잭션을 마무리한다. */
+    boolean canClose() {
+        if (busy && !Ui.confirm(this, "콘솔 닫기", info.name + " 콘솔에서 쿼리를 실행 중입니다. 취소하고 닫을까요?")) return false;
+        if (busy) cancel();
+        if (txPending && conn != null) {
+            int r = JOptionPane.showOptionDialog(this, info.name + " 콘솔에 커밋하지 않은 변경이 있습니다.",
+                    "트랜잭션", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null,
+                    new Object[]{"커밋", "롤백", "취소"}, "취소");
+            if (r != 0 && r != 1) return false;
+            boolean commit = r == 0;
+            Future<?> f = exec.submit(() -> {
+                try {
+                    if (commit) conn.commit(); else conn.rollback();
+                    txPending = false;
+                } catch (SQLException e) {
+                    log("실패: " + Ui.message(e), Ui.danger());
+                }
+            });
+            try {
+                f.get(15, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                return Ui.confirm(this, "트랜잭션", "커밋/롤백이 끝나지 않았습니다. 그래도 닫을까요?");
+            }
+        }
+        return true;
+    }
+
+    /** 콘솔을 닫을 때 (canClose 이후). */
+    void close() {
+        Keymap.removeListener(keymapListener);
+        autosave.stop();
+        saveFile();
+        exec.submit(() -> {
+            for (ResultPanel rp : results) rp.data.closeCursor();
+            closeConnection();
+        });
+        exec.shutdown();
+    }
+
+    // ------------------------------------------------------------------ 화면 상태
+
+    private void setBusy(boolean b) {
+        busy = b;
+        if (SwingUtilities.isEventDispatchThread()) updateButtons(); else SwingUtilities.invokeLater(this::updateButtons);
+    }
+
+    private void updateButtons() {
+        runBtn.setEnabled(!busy);
+        scriptBtn.setEnabled(!busy);
+        cancelBtn.setEnabled(busy);
+        commitBtn.setEnabled(!busy && !autoCommit);
+        rollbackBtn.setEnabled(!busy && !autoCommit);
+        commitBtn.setVisible(!autoCommit);
+        rollbackBtn.setVisible(!autoCommit);
+        schemaBox.setEnabled(!busy);
+        if (!autoCommit && txPending) {
+            txLabel.setText("  ● 커밋 안 된 변경 있음  ");
+            txLabel.setForeground(Ui.warn());
+        } else {
+            txLabel.setText(autoCommit ? "" : "  수동 커밋  ");
+            txLabel.setForeground(Ui.gray());
+        }
+        setCursor(busy ? java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.WAIT_CURSOR) : null);
+        editor.setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.TEXT_CURSOR));
+    }
+
+    private void setState(String s) {
+        SwingUtilities.invokeLater(() -> {
+            stateLabel.setText(s + "  ");
+            stateLabel.setForeground(s.equals("연결됨") ? Ui.okColor() : Ui.gray());
+        });
+    }
+
+    private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss");
+
+    void log(String text, Color color) {
+        String line = "[" + timeFmt.format(new Date()) + "] " + text + "\n";
+        SwingUtilities.invokeLater(() -> {
+            StyledDocument doc = log.getStyledDocument();
+            SimpleAttributeSet a = new SimpleAttributeSet();
+            if (color != null) StyleConstants.setForeground(a, color);
+            try {
+                if (doc.getLength() > 400_000) doc.remove(0, 100_000);
+                doc.insertString(doc.getLength(), line, a);
+                log.setCaretPosition(doc.getLength());
+            } catch (BadLocationException ignored) {
+                // 무시
+            }
+        });
+    }
+
+    /** 실행하는 문장을 잠깐 강조한다. */
+    private void flash(SqlSplitter.Stmt s) {
+        try {
+            int len = editor.getDocument().getLength();
+            if (s.end > len) return;
+            Color c = Ui.dark() ? new Color(0x2F4F2F) : new Color(0xD8F0D8);
+            Object tag = editor.getHighlighter().addHighlight(s.start, s.end, new DefaultHighlighter.DefaultHighlightPainter(c));
+            Timer t = new Timer(600, e -> editor.getHighlighter().removeHighlight(tag));
+            t.setRepeats(false);
+            t.start();
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
+    }
+
+    private void changeCase(boolean upper) {
+        String sel = editor.getSelectedText();
+        if (sel == null) return;
+        int a = editor.getSelectionStart();
+        editor.replaceSelection(upper ? sel.toUpperCase() : sel.toLowerCase());
+        editor.select(a, a + sel.length());
+    }
+
+    private void setReplaceVisible(boolean b) {
+        replaceLabel.setVisible(b);
+        replaceField.setVisible(b);
+        replaceBtn.setVisible(b);
+        replaceAllBtn.setVisible(b);
+    }
+
+    private void showFind(boolean replace) {
+        editor.exitBlock();
+        setReplaceVisible(replace);
+        findBar.setVisible(true);
+        String sel = editor.getSelectedText();
+        if (sel != null && !sel.contains("\n")) findField.setText(sel);
+        findField.selectAll();
+        findField.requestFocusInWindow();
+        revalidate();
+    }
+
+    private void hideFind() {
+        findBar.setVisible(false);
+        SearchEngine.markAll(editor, new SearchContext(""));
+        editor.requestFocusInWindow();
+        revalidate();
+    }
+
+    private SearchContext replaceContext() {
+        SearchContext ctx = new SearchContext(findField.getText());
+        ctx.setReplaceWith(replaceField.getText());
+        ctx.setMatchCase(false);
+        ctx.setSearchWrap(true);
+        ctx.setMarkAll(true);
+        return ctx;
+    }
+
+    private void replaceOne() {
+        if (findField.getText().isEmpty()) return;
+        if (!SearchEngine.replace(editor, replaceContext()).wasFound()) frame.status("'" + findField.getText() + "' 을(를) 찾지 못했습니다.");
+    }
+
+    private void replaceAll() {
+        if (findField.getText().isEmpty()) return;
+        int n = SearchEngine.replaceAll(editor, replaceContext()).getCount();
+        frame.status(n + "곳을 바꿨습니다.");
+    }
+
+    private void find(boolean forward) {
+        String q = findField.getText();
+        if (q.isEmpty()) {
+            showFind(false);
+            return;
+        }
+        SearchContext ctx = new SearchContext(q);
+        ctx.setSearchForward(forward);
+        ctx.setMatchCase(false);
+        ctx.setMarkAll(true);
+        ctx.setSearchWrap(true);
+        if (!SearchEngine.find(editor, ctx).wasFound()) frame.status("'" + q + "' 을(를) 찾지 못했습니다.");
+    }
+
+    void insertText(String text) {
+        int p = editor.getCaretPosition();
+        String before = p > 0 ? editor.getText().substring(Math.max(0, p - 1), p) : "";
+        String prefix = !before.isEmpty() && !before.equals("\n") ? "\n\n" : "";
+        editor.insert(prefix + text, p);
+        editor.requestFocusInWindow();
+    }
+
+    void applySettings() {
+        Themes.styleEditor(editor);
+        log.setFont(Themes.editorFont().deriveFont((float) Math.max(11, Settings.editorFontSize - 1)));
+        for (ResultPanel rp : results) rp.commentsReady(); // 헤더 회색 다시 계산
+        updateButtons();
+    }
+
+    void focusEditor() {
+        SwingUtilities.invokeLater(editor::requestFocusInWindow);
+    }
+
+    boolean isBusy() {
+        return busy;
+    }
+
+    boolean hasPendingTx() {
+        return txPending;
+    }
+}

@@ -1,0 +1,168 @@
+package com.dbdesk.core;
+
+import java.lang.reflect.Method;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 조회 결과 하나. 첫 페이지를 읽은 뒤 행이 더 남아 있으면 커서를 열어 둔 채로 "더 가져오기"를 지원한다.
+ * fetchMore / closeCursor 는 콘솔의 실행 스레드에서만 부른다.
+ */
+public class ResultData {
+
+    /** 결과 컬럼 정보. */
+    public static final class Col {
+        public String label;
+        /** 원래 컬럼 이름 (별칭이 아닌). 모르면 label. */
+        public String name;
+        public String table;
+        public String schema;
+        public String typeName;
+        public int sqlType;
+        public int precision;
+        public int scale;
+        /** 테이블 컬럼 코멘트 (나중에 채워짐). */
+        public volatile String comment;
+        /** 코멘트를 찾은 테이블 (툴팁용). */
+        public volatile String sourceTable;
+    }
+
+    public final String sql;
+    public final DbType db;
+    public final List<Col> cols = new ArrayList<>();
+    public final List<Object[]> rows = new ArrayList<>();
+    public boolean hasMore;
+    /** PG 자동커밋 상태의 최대 행 제한에 걸렸는지. */
+    public boolean truncated;
+    public long elapsedMs;
+
+    private Statement st;
+    private ResultSet rs;
+
+    public ResultData(String sql, DbType db) {
+        this.sql = sql;
+        this.db = db;
+    }
+
+    /** 메타데이터와 첫 페이지를 읽는다. */
+    public void read(ResultSet rs, int pageSize) throws SQLException {
+        readColumns(rs);
+        this.rs = rs;
+        fetch(pageSize);
+    }
+
+    /** 컬럼 정보만 읽는다 (커서는 건드리지 않음). */
+    public void readColumns(ResultSet rs) throws SQLException {
+        ResultSetMetaData md = rs.getMetaData();
+        int n = md.getColumnCount();
+        for (int i = 1; i <= n; i++) {
+            final int k = i;
+            Col c = new Col();
+            c.label = safe(() -> md.getColumnLabel(k));
+            if (c.label == null || c.label.isEmpty()) c.label = safe(() -> md.getColumnName(k));
+            c.name = safe(() -> md.getColumnName(k));
+            c.table = safe(() -> md.getTableName(k));
+            c.schema = db == DbType.MARIADB ? safe(() -> md.getCatalogName(k)) : safe(() -> md.getSchemaName(k));
+            c.typeName = safe(() -> md.getColumnTypeName(k));
+            try {
+                c.sqlType = md.getColumnType(i);
+                c.precision = md.getPrecision(i);
+                c.scale = md.getScale(i);
+            } catch (SQLException | RuntimeException ignored) {
+                // 일부 드라이버는 지원하지 않음
+            }
+            if (db == DbType.POSTGRESQL) {
+                // pgjdbc: getColumnName 은 별칭을 돌려주므로 원래 이름/스키마는 PGResultSetMetaData 에서 읽는다
+                String base = reflect(md, "getBaseColumnName", i);
+                if (base != null && !base.isEmpty()) c.name = base;
+                String bt = reflect(md, "getBaseTableName", i);
+                if (bt != null && !bt.isEmpty()) c.table = bt;
+                String bs = reflect(md, "getBaseSchemaName", i);
+                if (bs != null && !bs.isEmpty()) c.schema = bs;
+            }
+            if (c.name == null || c.name.isEmpty()) c.name = c.label;
+            cols.add(c);
+        }
+    }
+
+    private interface SqlSupplier {
+        String get() throws SQLException;
+    }
+
+    private static String safe(SqlSupplier s) {
+        try {
+            String v = s.get();
+            return v == null ? "" : v;
+        } catch (SQLException | RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static String reflect(ResultSetMetaData md, String method, int i) {
+        try {
+            Method m = md.getClass().getMethod(method, int.class);
+            m.setAccessible(true);
+            Object v = m.invoke(md, i);
+            return v == null ? null : v.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 최대 n 행을 더 읽는다. 읽은 행 수를 돌려준다. */
+    public int fetch(int n) throws SQLException {
+        if (rs == null) return 0;
+        int count = 0;
+        int cn = cols.size();
+        boolean more = false;
+        while (count < n) {
+            if (!rs.next()) {
+                more = false;
+                break;
+            }
+            Object[] row = new Object[cn];
+            for (int i = 0; i < cn; i++) row[i] = Values.read(rs, i + 1, cols.get(i).sqlType, db);
+            rows.add(row);
+            count++;
+            more = true;
+        }
+        hasMore = more && count == n;
+        if (!hasMore) closeCursor();
+        return count;
+    }
+
+    /** 커서를 넘겨받아 열어 둔다 (다음 페이지용). */
+    public void keep(Statement st) {
+        this.st = st;
+    }
+
+    public boolean cursorOpen() {
+        return rs != null;
+    }
+
+    public void closeCursor() {
+        if (rs == null && st == null) return;
+        try {
+            // MariaDB 는 스트리밍 결과를 닫을 때 남은 행을 모두 읽으므로, 먼저 쿼리를 취소한다
+            if (hasMore && db == DbType.MARIADB && st != null) st.cancel();
+        } catch (SQLException ignored) {
+            // 무시
+        }
+        try {
+            if (rs != null) rs.close();
+        } catch (SQLException ignored) {
+            // 무시
+        }
+        try {
+            if (st != null) st.close();
+        } catch (SQLException ignored) {
+            // 무시
+        }
+        rs = null;
+        st = null;
+    }
+}

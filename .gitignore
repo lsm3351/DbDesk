@@ -1,0 +1,12 @@
+# build output
+target/
+dist/
+# transfer bundle (copy of src + jars for the company file transfer)
+transfer/
+# JDBC drivers: download yourself (Oracle ojdbc license), see drivers/README.txt
+drivers/*.jar
+# IDE
+.idea/
+*.iml
+.vscode/
+out/

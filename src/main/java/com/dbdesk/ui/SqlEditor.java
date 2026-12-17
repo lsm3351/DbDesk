@@ -1,0 +1,695 @@
+package com.dbdesk.ui;
+
+import org.fife.ui.rsyntaxtextarea.RSyntaxTextArea;
+
+import javax.swing.SwingUtilities;
+import javax.swing.KeyStroke;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.Document;
+import javax.swing.text.Highlighter;
+import javax.swing.text.JTextComponent;
+import java.awt.Color;
+import java.awt.Graphics;
+import java.awt.Graphics2D;
+import java.awt.Point;
+import java.awt.Rectangle;
+import java.awt.Shape;
+import java.awt.Toolkit;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.StringSelection;
+import java.awt.event.InputEvent;
+import java.awt.event.InputMethodEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseEvent;
+import java.awt.geom.Rectangle2D;
+import java.text.AttributedCharacterIterator;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * SQL 에디터. RSyntaxTextArea 에 열(블록) 편집과 줄 편집(복제/삭제/이동)을 더한다.
+ *
+ * <p>열 편집: Alt+마우스 끌기, 가운데 버튼 끌기, Shift+Alt+방향키, 또는 열 편집 모드에서 그냥 끌기.
+ * 선택된 사각형의 모든 줄에 같은 글자가 입력·삭제되고, 복사/붙여넣기도 사각형 단위로 된다.</p>
+ */
+public class SqlEditor extends RSyntaxTextArea {
+
+    private boolean columnMode;          // 켜 두면 그냥 끌어도 열 선택
+    private boolean block;               // 열 선택 중
+    private boolean dragging;
+    private int anchorLine, anchorCol, caretLine, caretCol;
+    private Object blockTag;
+    private Runnable modeListener = () -> { };
+
+    public SqlEditor(int rows, int cols) {
+        super(rows, cols);
+        enableEvents(java.awt.AWTEvent.MOUSE_EVENT_MASK | java.awt.AWTEvent.MOUSE_MOTION_EVENT_MASK
+                | java.awt.AWTEvent.KEY_EVENT_MASK | java.awt.AWTEvent.INPUT_METHOD_EVENT_MASK);
+    }
+
+    // ------------------------------------------------------------------ 상태
+
+    public boolean isColumnMode() {
+        return columnMode;
+    }
+
+    public void setColumnMode(boolean on) {
+        columnMode = on;
+        if (!on) exitBlock();
+        modeListener.run();
+    }
+
+    public void toggleColumnMode() {
+        setColumnMode(!columnMode);
+    }
+
+    public boolean isBlockActive() {
+        return block;
+    }
+
+    public void setModeListener(Runnable r) {
+        modeListener = r == null ? () -> { } : r;
+    }
+
+    private int top() {
+        return Math.min(anchorLine, caretLine);
+    }
+
+    private int bottom() {
+        return Math.max(anchorLine, caretLine);
+    }
+
+    private int left() {
+        return Math.min(anchorCol, caretCol);
+    }
+
+    private int right() {
+        return Math.max(anchorCol, caretCol);
+    }
+
+    private void startBlock(int line, int col) {
+        anchorLine = caretLine = line;
+        anchorCol = caretCol = col;
+        if (!block) {
+            block = true;
+            try {
+                blockTag = getHighlighter().addHighlight(0, 0, new BlockPainter());
+            } catch (BadLocationException ignored) {
+                // 없음
+            }
+        }
+        select(getCaretPosition(), getCaretPosition());
+        getCaret().setVisible(false);
+        modeListener.run();
+        repaint();
+    }
+
+    /** 열 선택을 끝낸다. 실제 캐럿은 사각형의 캐럿 위치로 간다. */
+    public void exitBlock() {
+        if (!block) return;
+        block = false;
+        dragging = false;
+        if (blockTag != null) getHighlighter().removeHighlight(blockTag);
+        blockTag = null;
+        try {
+            setCaretPosition(offsetOf(caretLine, caretCol));
+        } catch (IllegalArgumentException ignored) {
+            // 무시
+        }
+        getCaret().setVisible(true);
+        modeListener.run();
+        repaint();
+    }
+
+    private void moveCaret(int line, int col) {
+        caretLine = clamp(line, 0, getLineCount() - 1);
+        caretCol = Math.max(0, col);
+        try {
+            int off = offsetOf(caretLine, caretCol);
+            Rectangle2D r = modelToView2D(off);
+            if (r != null) scrollRectToVisible(r.getBounds());
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
+        repaint();
+    }
+
+    private static int clamp(int v, int a, int b) {
+        return Math.max(a, Math.min(b, v));
+    }
+
+    // ------------------------------------------------------------------ 줄 / 칸 계산
+
+    private int lineLen(int line) {
+        try {
+            int s = getLineStartOffset(line);
+            int e = getLineEndOffset(line);
+            if (e > s && getDocument().getText(e - 1, 1).equals("\n")) e--;
+            return e - s;
+        } catch (BadLocationException e) {
+            return 0;
+        }
+    }
+
+    /** 줄의 col 칸 위치 오프셋 (줄 끝을 넘으면 줄 끝). */
+    private int offsetOf(int line, int col) {
+        try {
+            return getLineStartOffset(line) + Math.min(col, lineLen(line));
+        } catch (BadLocationException e) {
+            return getDocument().getLength();
+        }
+    }
+
+    private int charWidth() {
+        return Math.max(1, getFontMetrics(getFont()).charWidth('m'));
+    }
+
+    /** 줄/칸의 화면 x. 줄 끝을 넘는 칸은 빈칸 너비로 계산한다. */
+    private int xOf(int line, int col) {
+        try {
+            int len = lineLen(line);
+            int s = getLineStartOffset(line);
+            Rectangle2D r = modelToView2D(s + Math.min(col, len));
+            double x = r == null ? 0 : r.getX();
+            if (col > len) x += (double) (col - len) * charWidth();
+            return (int) Math.round(x);
+        } catch (BadLocationException e) {
+            return 0;
+        }
+    }
+
+    /** 화면 좌표 → {줄, 칸}. 줄 끝 오른쪽은 빈칸으로 계산한다. */
+    private int[] lineColAt(Point p) {
+        int off = viewToModel2D(p);
+        if (off < 0) off = 0;
+        try {
+            int line = getLineOfOffset(off);
+            int s = getLineStartOffset(line);
+            int len = lineLen(line);
+            int col = off - s;
+            Rectangle2D end = modelToView2D(s + len);
+            if (end != null && p.x > end.getX() + charWidth() / 2.0) {
+                col = len + (int) Math.round((p.x - end.getX()) / charWidth());
+            }
+            return new int[]{line, Math.max(0, col)};
+        } catch (BadLocationException e) {
+            return new int[]{0, 0};
+        }
+    }
+
+    private int[] caretLineCol() {
+        try {
+            int off = getCaretPosition();
+            int line = getLineOfOffset(off);
+            return new int[]{line, off - getLineStartOffset(line)};
+        } catch (BadLocationException e) {
+            return new int[]{0, 0};
+        }
+    }
+
+    // ------------------------------------------------------------------ 열 편집
+
+    /** Shift+Alt+방향키: 열 선택 늘리기 (선택이 없으면 캐럿에서 시작). */
+    public void extendBlock(int dLine, int dCol) {
+        if (!block) {
+            int[] lc = caretLineCol();
+            startBlock(lc[0], lc[1]);
+        }
+        moveCaret(caretLine + dLine, caretCol + dCol);
+    }
+
+    /** 사각형 각 줄의 [l, r) 를 지우고 그 자리에 text 를 넣는다 (아래 줄부터). */
+    private void replaceBlock(List<String> texts) {
+        int l = left();
+        int r = right();
+        int t = top();
+        int b = bottom();
+        Document doc = getDocument();
+        beginAtomicEdit();
+        try {
+            for (int line = b; line >= t; line--) {
+                String text = texts.size() == 1 ? texts.get(0) : line - t < texts.size() ? texts.get(line - t) : "";
+                int len = lineLen(line);
+                int s = getLineStartOffset(line);
+                int a = Math.min(l, len);
+                int e = Math.min(r, len);
+                if (e > a) doc.remove(s + a, e - a);
+                if (text.isEmpty()) continue;
+                StringBuilder pad = new StringBuilder();
+                for (int i = len; i < l; i++) pad.append(' ');
+                doc.insertString(s + a, pad + text, null);
+            }
+        } catch (BadLocationException ignored) {
+            // 무시
+        } finally {
+            endAtomicEdit();
+        }
+    }
+
+    private void blockType(String s) {
+        int l = left();
+        List<String> one = new ArrayList<>();
+        one.add(s);
+        replaceBlock(one);
+        anchorCol = caretCol = l + s.length();
+        repaint();
+    }
+
+    private void blockBackspace() {
+        if (left() != right()) {
+            blockType("");
+            return;
+        }
+        int c = left();
+        if (c == 0) return;
+        Document doc = getDocument();
+        beginAtomicEdit();
+        try {
+            for (int line = bottom(); line >= top(); line--) {
+                if (lineLen(line) >= c) doc.remove(getLineStartOffset(line) + c - 1, 1);
+            }
+        } catch (BadLocationException ignored) {
+            // 무시
+        } finally {
+            endAtomicEdit();
+        }
+        anchorCol = caretCol = c - 1;
+        repaint();
+    }
+
+    private void blockDelete() {
+        if (left() != right()) {
+            blockType("");
+            return;
+        }
+        int c = left();
+        Document doc = getDocument();
+        beginAtomicEdit();
+        try {
+            for (int line = bottom(); line >= top(); line--) {
+                if (lineLen(line) > c) doc.remove(getLineStartOffset(line) + c, 1);
+            }
+        } catch (BadLocationException ignored) {
+            // 무시
+        } finally {
+            endAtomicEdit();
+        }
+        repaint();
+    }
+
+    /** 사각형 안의 글자 (줄마다 한 줄). */
+    public String blockText() {
+        StringBuilder sb = new StringBuilder();
+        for (int line = top(); line <= bottom(); line++) {
+            int len = lineLen(line);
+            int a = Math.min(left(), len);
+            int e = Math.min(right(), len);
+            try {
+                if (line > top()) sb.append('\n');
+                sb.append(getText(getLineStartOffset(line) + a, e - a));
+            } catch (BadLocationException ignored) {
+                // 무시
+            }
+        }
+        return sb.toString();
+    }
+
+    @Override
+    public void copy() {
+        if (!block) {
+            super.copy();
+            return;
+        }
+        if (left() == right()) return;
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(blockText()), null);
+    }
+
+    @Override
+    public void cut() {
+        if (!block) {
+            super.cut();
+            return;
+        }
+        if (!isEditable() || left() == right()) return;
+        copy();
+        blockType("");
+    }
+
+    @Override
+    public void paste() {
+        if (!block) {
+            super.paste();
+            return;
+        }
+        if (!isEditable()) return;
+        String text;
+        try {
+            text = (String) Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
+        } catch (Exception e) {
+            return;
+        }
+        if (text == null) return;
+        String[] lines = text.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
+        if (lines.length > 1 && lines[lines.length - 1].isEmpty()) {
+            String[] l2 = new String[lines.length - 1];
+            System.arraycopy(lines, 0, l2, 0, l2.length);
+            lines = l2;
+        }
+        if (lines.length == 1) {
+            blockType(lines[0]);
+            return;
+        }
+        // 여러 줄: 줄 수가 사각형보다 많으면 아래로 늘린다 (문서 끝까지)
+        if (lines.length > bottom() - top() + 1) {
+            int newBottom = Math.min(getLineCount() - 1, top() + lines.length - 1);
+            if (anchorLine >= caretLine) anchorLine = newBottom; else caretLine = newBottom;
+        }
+        int l = left();
+        List<String> list = new ArrayList<>();
+        int max = 0;
+        for (String s : lines) {
+            list.add(s);
+            max = Math.max(max, s.length());
+        }
+        replaceBlock(list);
+        anchorCol = caretCol = l + lines[Math.min(lines.length, bottom() - top() + 1) - 1].length();
+        repaint();
+    }
+
+    @Override
+    protected void processKeyEvent(KeyEvent e) {
+        if (block && handleBlockKey(e)) {
+            e.consume();
+            return;
+        }
+        if (!block && columnMode && e.getID() == KeyEvent.KEY_PRESSED && e.getModifiersEx() == InputEvent.SHIFT_DOWN_MASK) {
+            int dl = e.getKeyCode() == KeyEvent.VK_UP ? -1 : e.getKeyCode() == KeyEvent.VK_DOWN ? 1 : 0;
+            int dc = e.getKeyCode() == KeyEvent.VK_LEFT ? -1 : e.getKeyCode() == KeyEvent.VK_RIGHT ? 1 : 0;
+            if (dl != 0 || dc != 0) {
+                extendBlock(dl, dc);
+                e.consume();
+                return;
+            }
+        }
+        super.processKeyEvent(e);
+    }
+
+    /** 열 선택 중의 키 처리. true 면 여기서 끝. */
+    private boolean handleBlockKey(KeyEvent e) {
+        int mods = e.getModifiersEx() & (InputEvent.CTRL_DOWN_MASK | InputEvent.ALT_DOWN_MASK
+                | InputEvent.SHIFT_DOWN_MASK | InputEvent.META_DOWN_MASK);
+        boolean ctrlOrAlt = (mods & (InputEvent.CTRL_DOWN_MASK | InputEvent.ALT_DOWN_MASK | InputEvent.META_DOWN_MASK)) != 0;
+        if (e.getID() == KeyEvent.KEY_TYPED) {
+            char c = e.getKeyChar();
+            if (c == KeyEvent.CHAR_UNDEFINED || c < 32 || c == 127) return c == '\b' || c == 127; // 백스페이스/Del 의 typed 는 버림
+            if (ctrlOrAlt && !((mods & InputEvent.CTRL_DOWN_MASK) != 0 && (mods & InputEvent.ALT_DOWN_MASK) != 0)) return false;
+            if (!isEditable()) return true;
+            blockType(String.valueOf(c));
+            return true;
+        }
+        if (e.getID() != KeyEvent.KEY_PRESSED) return false;
+        int k = e.getKeyCode();
+        if (k == KeyEvent.VK_SHIFT || k == KeyEvent.VK_CONTROL || k == KeyEvent.VK_ALT || k == KeyEvent.VK_META
+                || k == KeyEvent.VK_ALT_GRAPH) return false;
+        KeyStroke ks = KeyStroke.getKeyStrokeForEvent(e);
+        // 열 선택 늘리기 키는 단축키 처리로 넘긴다
+        if (ks.equals(Keymap.get(Keymap.COL_UP)) || ks.equals(Keymap.get(Keymap.COL_DOWN))
+                || ks.equals(Keymap.get(Keymap.COL_LEFT)) || ks.equals(Keymap.get(Keymap.COL_RIGHT))
+                || ks.equals(Keymap.get(Keymap.COL_MODE))) return false;
+        if (mods == 0 || mods == InputEvent.SHIFT_DOWN_MASK) {
+            boolean shift = mods == InputEvent.SHIFT_DOWN_MASK;
+            switch (k) {
+                case KeyEvent.VK_ESCAPE:
+                    exitBlock();
+                    return true;
+                case KeyEvent.VK_BACK_SPACE:
+                    if (isEditable()) blockBackspace();
+                    return true;
+                case KeyEvent.VK_DELETE:
+                    if (isEditable()) blockDelete();
+                    return true;
+                case KeyEvent.VK_LEFT:
+                case KeyEvent.VK_RIGHT: {
+                    int d = k == KeyEvent.VK_LEFT ? -1 : 1;
+                    if (shift) moveCaret(caretLine, caretCol + d);
+                    else {
+                        int c = Math.max(0, (d < 0 ? left() : right()) + (left() == right() ? d : 0));
+                        anchorCol = caretCol = c;
+                        repaint();
+                    }
+                    return true;
+                }
+                case KeyEvent.VK_UP:
+                case KeyEvent.VK_DOWN:
+                    if (shift) {
+                        moveCaret(caretLine + (k == KeyEvent.VK_UP ? -1 : 1), caretCol);
+                        return true;
+                    }
+                    exitBlock();
+                    return false;
+                case KeyEvent.VK_HOME:
+                    if (shift) moveCaret(caretLine, 0); else {
+                        anchorCol = caretCol = 0;
+                        repaint();
+                    }
+                    return true;
+                case KeyEvent.VK_END: {
+                    int max = 0;
+                    for (int line = top(); line <= bottom(); line++) max = Math.max(max, lineLen(line));
+                    if (shift) moveCaret(caretLine, max); else {
+                        anchorCol = caretCol = max;
+                        repaint();
+                    }
+                    return true;
+                }
+                case KeyEvent.VK_TAB:
+                    if (!isEditable()) return true;
+                    int ts = getTabSize();
+                    StringBuilder sp = new StringBuilder();
+                    for (int i = left() % ts; i < ts; i++) sp.append(' ');
+                    blockType(sp.toString());
+                    return true;
+                case KeyEvent.VK_ENTER:
+                    exitBlock();
+                    return false;
+                default:
+                    return false; // 글자 키는 KEY_TYPED 에서 처리
+            }
+        }
+        // 복사/잘라내기/붙여넣기는 copy()/cut()/paste() 재정의로 처리된다
+        if (ks.equals(KeyStroke.getKeyStroke("ctrl C")) || ks.equals(KeyStroke.getKeyStroke("ctrl X"))
+                || ks.equals(KeyStroke.getKeyStroke("ctrl V")) || ks.equals(KeyStroke.getKeyStroke("ctrl INSERT"))
+                || ks.equals(KeyStroke.getKeyStroke("shift INSERT")) || ks.equals(KeyStroke.getKeyStroke("shift DELETE"))) {
+            return false;
+        }
+        // 그 밖의 단축키(실행, 실행 취소 등)는 열 선택을 끝내고 원래대로 처리
+        exitBlock();
+        return false;
+    }
+
+    @Override
+    protected void processInputMethodEvent(InputMethodEvent e) {
+        if (block && e.getID() == InputMethodEvent.INPUT_METHOD_TEXT_CHANGED) {
+            // 한글 등 입력기: 조합이 끝난 글자만 사각형에 넣는다
+            int committed = e.getCommittedCharacterCount();
+            AttributedCharacterIterator it = e.getText();
+            if (committed > 0 && it != null && isEditable()) {
+                StringBuilder sb = new StringBuilder();
+                char c = it.first();
+                for (int i = 0; i < committed && c != AttributedCharacterIterator.DONE; i++, c = it.next()) sb.append(c);
+                blockType(sb.toString());
+            }
+            e.consume();
+            return;
+        }
+        super.processInputMethodEvent(e);
+    }
+
+    @Override
+    protected void processMouseEvent(MouseEvent e) {
+        boolean left = SwingUtilities.isLeftMouseButton(e);
+        boolean middle = SwingUtilities.isMiddleMouseButton(e);
+        if (e.getID() == MouseEvent.MOUSE_PRESSED && !e.isPopupTrigger()) {
+            boolean alt = (e.getModifiersEx() & InputEvent.ALT_DOWN_MASK) != 0;
+            if ((left && (alt || columnMode) && e.getClickCount() == 1) || middle) {
+                requestFocusInWindow();
+                int[] lc = lineColAt(e.getPoint());
+                startBlock(lc[0], lc[1]);
+                dragging = true;
+                e.consume();
+                return;
+            }
+            if (block) exitBlock();
+        } else if (e.getID() == MouseEvent.MOUSE_RELEASED && dragging) {
+            dragging = false;
+            if (anchorLine == caretLine && anchorCol == caretCol) {
+                // 끌지 않고 클릭만 했으면 보통 캐럿으로
+                int line = caretLine;
+                int col = caretCol;
+                exitBlock();
+                setCaretPosition(offsetOf(line, col));
+            }
+            e.consume();
+            return;
+        } else if (dragging && (e.getID() == MouseEvent.MOUSE_CLICKED)) {
+            e.consume();
+            return;
+        }
+        super.processMouseEvent(e);
+    }
+
+    @Override
+    protected void processMouseMotionEvent(MouseEvent e) {
+        if (dragging && e.getID() == MouseEvent.MOUSE_DRAGGED) {
+            int[] lc = lineColAt(e.getPoint());
+            moveCaret(lc[0], lc[1]);
+            e.consume();
+            return;
+        }
+        super.processMouseMotionEvent(e);
+    }
+
+    /** 열 선택 사각형과 줄마다의 캐럿을 그린다. */
+    private final class BlockPainter implements Highlighter.HighlightPainter {
+        @Override
+        public void paint(Graphics g, int p0, int p1, Shape bounds, JTextComponent c) {
+            if (!block) return;
+            Graphics2D g2 = (Graphics2D) g;
+            Color sel = getSelectionColor();
+            Color caret = getCaretColor();
+            int lh = getLineHeight();
+            Rectangle clip = g.getClipBounds();
+            for (int line = top(); line <= bottom(); line++) {
+                int y;
+                try {
+                    Rectangle2D r = modelToView2D(getLineStartOffset(line));
+                    if (r == null) continue;
+                    y = (int) r.getY();
+                } catch (BadLocationException ex) {
+                    continue;
+                }
+                if (clip != null && (y > clip.y + clip.height || y + lh < clip.y)) continue;
+                int x1 = xOf(line, left());
+                int x2 = xOf(line, right());
+                if (x2 > x1) {
+                    g2.setColor(sel);
+                    g2.fillRect(x1, y, x2 - x1, lh);
+                }
+                g2.setColor(caret);
+                int cx = xOf(line, caretCol);
+                g2.fillRect(cx, y, 2, lh);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 줄 편집
+
+    /** 선택이 걸친 줄 범위 {첫 줄, 끝 줄}. 선택 끝이 줄 맨 앞이면 그 줄은 뺀다. */
+    private int[] selectedLines() throws BadLocationException {
+        int s = getSelectionStart();
+        int e = getSelectionEnd();
+        int l1 = getLineOfOffset(s);
+        int l2 = getLineOfOffset(e);
+        if (e > s && l2 > l1 && e == getLineStartOffset(l2)) l2--;
+        return new int[]{l1, l2};
+    }
+
+    /** 줄 복제. 한 줄 안의 선택이면 선택한 글자만 바로 뒤에 복제한다. */
+    public void duplicateLines() {
+        exitBlock();
+        try {
+            int s = getSelectionStart();
+            int e = getSelectionEnd();
+            if (e > s && getLineOfOffset(s) == getLineOfOffset(e)) {
+                String t = getText(s, e - s);
+                getDocument().insertString(e, t, null);
+                select(e, e + t.length());
+                return;
+            }
+            int[] ln = selectedLines();
+            int a = getLineStartOffset(ln[0]);
+            int b = getLineEndOffset(ln[1]);
+            String text = getText(a, b - a);
+            int caretRel = getCaretPosition() - a;
+            boolean lastLine = !text.endsWith("\n");
+            beginAtomicEdit();
+            try {
+                if (lastLine) {
+                    getDocument().insertString(b, "\n" + text, null);
+                } else {
+                    getDocument().insertString(b, text, null);
+                }
+            } finally {
+                endAtomicEdit();
+            }
+            int newStart = lastLine ? b + 1 : b;
+            if (e > s) select(newStart + (s - a), newStart + (e - a)); else setCaretPosition(newStart + caretRel);
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
+    }
+
+    /** 줄 삭제 (선택이 걸친 모든 줄). */
+    public void deleteLines() {
+        exitBlock();
+        try {
+            int[] ln = selectedLines();
+            int a = getLineStartOffset(ln[0]);
+            int b = getLineEndOffset(ln[1]);
+            int col = getCaretPosition() - getLineStartOffset(getLineOfOffset(getCaretPosition()));
+            boolean endsWithNewline = b > a && getText(b - 1, 1).equals("\n");
+            if (!endsWithNewline && a > 0) a--; // 마지막 줄이면 앞 줄의 줄바꿈을 지운다
+            getDocument().remove(a, b - a);
+            int line = Math.min(ln[0], getLineCount() - 1);
+            setCaretPosition(getLineStartOffset(line) + Math.min(col, lineLen(line)));
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
+    }
+
+    /** 줄 위/아래로 이동 (선택이 걸친 줄 전체). */
+    public void moveLines(int dir) {
+        exitBlock();
+        try {
+            int[] ln = selectedLines();
+            if (dir < 0 && ln[0] == 0) return;
+            if (dir > 0 && ln[1] >= getLineCount() - 1) return;
+            int selS = getSelectionStart();
+            int selE = getSelectionEnd();
+            int a = getLineStartOffset(ln[0]);
+            int b = getLineEndOffset(ln[1]);
+            String block = getText(a, b - a);
+            if (!block.endsWith("\n")) block += "\n";
+            beginAtomicEdit();
+            int shift;
+            try {
+                if (dir < 0) {
+                    int pa = getLineStartOffset(ln[0] - 1);
+                    String prev = getText(pa, a - pa);
+                    String rest = getText(a, b - a);
+                    boolean last = !rest.endsWith("\n");
+                    getDocument().remove(pa, b - pa);
+                    String moved = last ? rest + "\n" + prev.substring(0, prev.length() - 1) : rest + prev;
+                    getDocument().insertString(pa, moved, null);
+                    shift = -(a - pa);
+                } else {
+                    int nb = getLineEndOffset(ln[1] + 1);
+                    String next = getText(b, nb - b);
+                    String cur = getText(a, b - a);
+                    boolean last = !next.endsWith("\n");
+                    getDocument().remove(a, nb - a);
+                    String moved = last ? next + "\n" + cur.substring(0, cur.length() - 1) : next + cur;
+                    getDocument().insertString(a, moved, null);
+                    shift = last ? next.length() + 1 : next.length();
+                }
+            } finally {
+                endAtomicEdit();
+            }
+            int len = getDocument().getLength();
+            if (selE > selS) select(clamp(selS + shift, 0, len), clamp(selE + shift, 0, len));
+            else setCaretPosition(clamp(selS + shift, 0, len));
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
+    }
+}

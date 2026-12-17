@@ -1,0 +1,207 @@
+package com.dbdesk.ui;
+
+import com.dbdesk.core.Settings;
+import com.formdev.flatlaf.FlatLaf;
+import com.formdev.flatlaf.themes.FlatMacDarkLaf;
+import com.formdev.flatlaf.themes.FlatMacLightLaf;
+import org.fife.ui.rsyntaxtextarea.RSyntaxTextArea;
+import org.fife.ui.rsyntaxtextarea.RSyntaxUtilities;
+import org.fife.ui.rsyntaxtextarea.Style;
+import org.fife.ui.rsyntaxtextarea.SyntaxScheme;
+import org.fife.ui.rsyntaxtextarea.Token;
+import org.fife.ui.rtextarea.Gutter;
+
+import javax.swing.UIManager;
+import java.awt.Color;
+import java.awt.Dimension;
+import java.awt.Font;
+import java.awt.Insets;
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * 라이트/다크 테마. FlatLaf 의 macOS 스타일 테마를 바탕으로 둥근 모서리, 얇은 스크롤바,
+ * 줄무늬 그리드를 쓰고, SQL 에디터 색은 테마에 맞춘 전용 팔레트로 칠한다.
+ */
+public final class Themes {
+    private Themes() {
+    }
+
+    /** 에디터 색 팔레트. */
+    private static final class Palette {
+        Color bg, fg, currentLine, selection, caret, gutterBg, gutterFg, bracket, occurrence;
+        Color keyword, function, dataType, string, number, comment, operator, ident;
+        boolean boldKeywords;
+    }
+
+    private static Palette palette(boolean dark) {
+        Palette p = new Palette();
+        if (dark) {
+            p.bg = new Color(0x1E1F22);
+            p.fg = new Color(0xBCBEC4);
+            p.currentLine = new Color(0x26282E);
+            p.selection = new Color(0x214283);
+            p.caret = new Color(0xCED0D6);
+            p.gutterBg = new Color(0x1E1F22);
+            p.gutterFg = new Color(0x4B5059);
+            p.bracket = new Color(0x3B514D);
+            p.occurrence = new Color(0x373B41);
+            p.keyword = new Color(0xC678DD);
+            p.function = new Color(0x61AFEF);
+            p.dataType = new Color(0xE5C07B);
+            p.string = new Color(0x98C379);
+            p.number = new Color(0xD19A66);
+            p.comment = new Color(0x7F848E);
+            p.operator = new Color(0x56B6C2);
+            p.ident = new Color(0xBCBEC4);
+            p.boldKeywords = false;
+        } else {
+            p.bg = Color.WHITE;
+            p.fg = new Color(0x080808);
+            p.currentLine = new Color(0xF5F8FE);
+            p.selection = new Color(0xA6D2FF);
+            p.caret = new Color(0x000000);
+            p.gutterBg = Color.WHITE;
+            p.gutterFg = new Color(0xAEB3C2);
+            p.bracket = new Color(0xD7E6FF);
+            p.occurrence = new Color(0xEDEBFC);
+            p.keyword = new Color(0x0033B3);
+            p.function = new Color(0x00627A);
+            p.dataType = new Color(0x871094);
+            p.string = new Color(0x067D17);
+            p.number = new Color(0x1750EB);
+            p.comment = new Color(0x8C8C8C);
+            p.operator = new Color(0x080808);
+            p.ident = new Color(0x080808);
+            p.boldKeywords = true;
+        }
+        return p;
+    }
+
+    public static void apply(boolean dark) {
+        Map<String, String> extra = new HashMap<>();
+        extra.put("@accentColor", dark ? "#3D7EFF" : "#2F6FED");
+        FlatLaf.setGlobalExtraDefaults(extra);
+        if (dark) FlatMacDarkLaf.setup(); else FlatMacLightLaf.setup();
+
+        UIManager.put("Component.arc", 8);
+        UIManager.put("Button.arc", 8);
+        UIManager.put("TextComponent.arc", 8);
+        UIManager.put("CheckBox.arc", 4);
+        UIManager.put("Component.focusWidth", 1);
+        UIManager.put("Component.arrowType", "chevron");
+        UIManager.put("ScrollBar.showButtons", false);
+        UIManager.put("ScrollBar.width", 10);
+        UIManager.put("ScrollBar.thumbArc", 999);
+        UIManager.put("ScrollBar.thumbInsets", new Insets(2, 2, 2, 2));
+        UIManager.put("ScrollBar.trackArc", 999);
+        UIManager.put("SplitPane.dividerSize", 5);
+        UIManager.put("SplitPaneDivider.style", "plain");
+        UIManager.put("TabbedPane.tabHeight", 32);
+        UIManager.put("TabbedPane.showTabSeparators", false);
+        UIManager.put("TabbedPane.tabSelectionHeight", 2);
+        UIManager.put("TabbedPane.tabInsets", new Insets(4, 12, 4, 12));
+        UIManager.put("ToolBar.margin", new Insets(2, 4, 2, 4));
+        UIManager.put("Tree.rowHeight", 24);
+        UIManager.put("Tree.showDefaultIcons", false);
+        UIManager.put("Table.rowHeight", 24);
+        UIManager.put("Table.showVerticalLines", true);
+        UIManager.put("Table.showHorizontalLines", true);
+        UIManager.put("Table.intercellSpacing", new Dimension(1, 1));
+        UIManager.put("Table.gridColor", res(dark ? 0x2E3035 : 0xEBECF0));
+        UIManager.put("Table.alternateRowColor", res(dark ? 0x232428 : 0xF7F8FA));
+        UIManager.put("TableHeader.height", 40);
+        UIManager.put("TableHeader.separatorColor", res(dark ? 0x393B40 : 0xDFE1E5));
+        UIManager.put("TableHeader.bottomSeparatorColor", res(dark ? 0x393B40 : 0xDFE1E5));
+        UIManager.put("List.cellHeight", 26);
+        UIManager.put("PopupMenu.borderCornerRadius", 8);
+        UIManager.put("Popup.borderCornerRadius", 8);
+    }
+
+    /** 테마를 바꿀 때 컴포넌트 색이 같이 바뀌도록 UIResource 로 넣는다. */
+    private static Color res(int rgb) {
+        return new javax.swing.plaf.ColorUIResource(rgb);
+    }
+
+    /** 실행 중 테마 바꾸기. */
+    public static void switchTo(boolean dark) {
+        apply(dark);
+        FlatLaf.updateUI();
+    }
+
+    public static Font editorFont() {
+        return new Font(Settings.editorFont, Font.PLAIN, Settings.editorFontSize);
+    }
+
+    /** SQL 에디터 색과 글꼴. 스크롤 패인(RTextScrollPane)에 넣은 뒤에 불러야 줄번호 영역도 칠해진다. */
+    public static void styleEditor(RSyntaxTextArea ta) {
+        Palette p = palette(Ui.dark());
+        Font base = editorFont();
+        ta.setFont(base);
+        ta.setBackground(p.bg);
+        ta.setForeground(p.fg);
+        ta.setCaretColor(p.caret);
+        ta.setCurrentLineHighlightColor(p.currentLine);
+        ta.setFadeCurrentLineHighlight(false);
+        ta.setSelectionColor(p.selection);
+        ta.setUseSelectedTextColor(false);
+        ta.setMatchedBracketBGColor(p.bracket);
+        ta.setMatchedBracketBorderColor(p.bracket);
+        ta.setMarkOccurrencesColor(p.occurrence);
+        ta.setPaintMatchedBracketPair(true);
+
+        SyntaxScheme s = new SyntaxScheme(base);
+        Font bold = base.deriveFont(Font.BOLD);
+        Font italic = base.deriveFont(Font.ITALIC);
+        for (int i = 0; i < s.getStyleCount(); i++) {
+            if (s.getStyle(i) == null) s.setStyle(i, new Style(p.fg));
+            else s.getStyle(i).foreground = p.fg;
+        }
+        set(s, Token.RESERVED_WORD, p.keyword, p.boldKeywords ? bold : null);
+        set(s, Token.RESERVED_WORD_2, p.keyword, p.boldKeywords ? bold : null);
+        set(s, Token.FUNCTION, p.function, null);
+        set(s, Token.DATA_TYPE, p.dataType, null);
+        set(s, Token.LITERAL_STRING_DOUBLE_QUOTE, p.string, null);
+        set(s, Token.LITERAL_CHAR, p.string, null);
+        set(s, Token.LITERAL_BACKQUOTE, p.ident, null);
+        set(s, Token.LITERAL_NUMBER_DECIMAL_INT, p.number, null);
+        set(s, Token.LITERAL_NUMBER_FLOAT, p.number, null);
+        set(s, Token.LITERAL_NUMBER_HEXADECIMAL, p.number, null);
+        set(s, Token.LITERAL_BOOLEAN, p.keyword, null);
+        set(s, Token.COMMENT_EOL, p.comment, italic);
+        set(s, Token.COMMENT_MULTILINE, p.comment, italic);
+        set(s, Token.COMMENT_DOCUMENTATION, p.comment, italic);
+        set(s, Token.OPERATOR, p.operator, null);
+        set(s, Token.SEPARATOR, p.fg, null);
+        set(s, Token.IDENTIFIER, p.ident, null);
+        set(s, Token.VARIABLE, p.number, null);
+        set(s, Token.PREPROCESSOR, p.comment, null);
+        set(s, Token.ERROR_IDENTIFIER, p.fg, null);
+        set(s, Token.ERROR_STRING_DOUBLE, p.string, null);
+        set(s, Token.ERROR_CHAR, p.string, null);
+        ta.setSyntaxScheme(s);
+
+        Gutter g = RSyntaxUtilities.getGutter(ta);
+        if (g != null) {
+            g.setBackground(p.gutterBg);
+            g.setLineNumberColor(p.gutterFg);
+            g.setLineNumberFont(base.deriveFont(Math.max(10f, base.getSize2D() - 1)));
+            g.setBorderColor(p.gutterBg);
+            g.setCurrentLineNumberColor(p.fg);
+        }
+        ta.revalidate();
+        ta.repaint();
+    }
+
+    private static void set(SyntaxScheme s, int token, Color c, Font f) {
+        Style st = s.getStyle(token);
+        if (st == null) {
+            st = new Style();
+            s.setStyle(token, st);
+        }
+        st.foreground = c;
+        st.background = null;
+        st.font = f;
+        st.underline = false;
+    }
+}
