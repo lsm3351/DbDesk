@@ -15,6 +15,7 @@ import com.dbdesk.core.SqlTables;
 import com.dbdesk.core.TableInfo;
 import org.fife.ui.autocomplete.AutoCompletion;
 import com.dbdesk.core.SqlFormatter;
+import com.dbdesk.core.SqlComments;
 import org.fife.ui.rsyntaxtextarea.RSyntaxTextAreaEditorKit;
 import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
 import org.fife.ui.rtextarea.RTextScrollPane;
@@ -491,6 +492,8 @@ public class ConsolePanel extends JPanel {
             frame.status("실행 계획을 볼 SQL 이 없습니다.");
             return;
         }
+        // 앞 주석(설명)은 EXPLAIN 앞에 붙지 않게 뗀다
+        sql = SqlComments.stripLeading(SqlComments.executable(sql, info.type), info.type);
         String w = SqlTables.firstWord(sql);
         if (w.equals("EXPLAIN")) {
             runSql(sql, "실행 계획");
@@ -937,10 +940,14 @@ public class ConsolePanel extends JPanel {
                 st.setFetchSize(Math.min(Settings.pageSize, 1000));
                 boolean pgBuffered = info.type == DbType.POSTGRESQL && conn.getAutoCommit();
                 if (pgBuffered) st.setMaxRows(100_000);
-                boolean isRs = st.execute(s.sql);
+                // DB 가 모르는 # 주석은 떼고 보낸다 (MariaDB 말고)
+                String execSql = SqlComments.executable(s.sql, info.type);
+                String desc = SqlComments.title(s.sql, info.type);
+                int stmtResults = 0;
+                boolean isRs = st.execute(execSql);
                 while (true) {
                     if (isRs) {
-                        ResultData d = new ResultData(s.sql, info.type);
+                        ResultData d = new ResultData(execSql, info.type);
                         d.read(st.getResultSet(), Settings.pageSize);
                         d.elapsedMs = System.currentTimeMillis() - t0;
                         if (pgBuffered && d.rows.size() + (d.hasMore ? 1 : 0) >= 100_000) d.truncated = true;
@@ -951,7 +958,10 @@ public class ConsolePanel extends JPanel {
                             lastOpen = d;
                         }
                         resultNo++;
-                        String t = title != null ? title : resultTitle(s.sql, resultNo);
+                        stmtResults++;
+                        String t = title != null ? title
+                                : desc != null ? (stmtResults > 1 ? desc + " (" + stmtResults + ")" : desc)
+                                : resultTitle(s.sql, resultNo);
                         status = d.rows.size() + (d.hasMore ? "+" : "") + "행";
                         log(String.format("  %,d행%s · %d ms", d.rows.size(), d.hasMore ? " (더 있음)" : "", d.elapsedMs), Ui.okColor());
                         SwingUtilities.invokeLater(() -> {

@@ -21,7 +21,8 @@ final class SqlLexer {
         if (c == '"') return Kind.QUOTED_IDENT;
         if (c == '`' && t == DbType.MARIADB) return Kind.QUOTED_IDENT;
         if (c == '-' && n == '-') return Kind.LINE_COMMENT;
-        if (c == '#' && t == DbType.MARIADB) return Kind.LINE_COMMENT;
+        // # 주석: MariaDB 는 어디서나, 다른 DB 는 줄 맨 앞(앞에 공백만)일 때. 실행할 때 DbDesk 가 떼고 보낸다.
+        if (c == '#' && (t == DbType.MARIADB || atLineStart(s, i))) return Kind.LINE_COMMENT;
         if (c == '/' && n == '*') return Kind.BLOCK_COMMENT;
         if ((c == 'q' || c == 'Q' || c == 'n' || c == 'N') && t == DbType.ORACLE && (i == 0 || !identChar(s.charAt(i - 1)))) {
             if (n == '\'') return Kind.STRING;
@@ -107,6 +108,16 @@ final class SqlLexer {
             j++;
         }
         return -1;
+    }
+
+    /** i 앞이 줄 처음이거나 공백/탭뿐인지. */
+    static boolean atLineStart(String s, int i) {
+        for (int j = i - 1; j >= 0; j--) {
+            char c = s.charAt(j);
+            if (c == '\n' || c == '\r') return true;
+            if (c != ' ' && c != '\t') return false;
+        }
+        return true;
     }
 
     /** 주석과 공백 말고 실제 SQL 이 있는지. */

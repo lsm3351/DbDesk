@@ -31,6 +31,7 @@ public class SelfTest {
         formatter();
         folders();
         objectInfo();
+        sqlComments();
         if (h2Available()) h2(); else System.out.println("  (H2 not found in lib-test: DB tests skipped)");
         System.out.println("  self test: " + passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);
@@ -50,6 +51,22 @@ public class SelfTest {
         List<String> out = new java.util.ArrayList<>();
         for (SqlSplitter.Stmt s : l) out.add(s.sql);
         return out;
+    }
+
+    static void sqlComments() {
+        DbType o = DbType.ORACLE;
+        DbType m = DbType.MARIADB;
+        check("title hash", "부서별 인원", com.dbdesk.core.SqlComments.title("#부서별 인원\nselect * from dept", o));
+        check("title dash", "사원 목록", com.dbdesk.core.SqlComments.title("-- 사원 목록\nselect 1", m));
+        check("title block", "주문 이력", com.dbdesk.core.SqlComments.title("/* 주문 이력 */\nselect 1", o));
+        check("title nearest", "실제 설명", com.dbdesk.core.SqlComments.title("-- =====\n-- 작성: 홍길동\n-- 실제 설명\n-- =====\nselect 1", o));
+        check("title none", "null", String.valueOf(com.dbdesk.core.SqlComments.title("select 1 -- x", o)));
+        check("exec strip hash", "select * from dept", com.dbdesk.core.SqlComments.executable("#부서별 인원\nselect * from dept", o));
+        check("exec keep mariadb", "#a\nselect 1", com.dbdesk.core.SqlComments.executable("#a\nselect 1", m));
+        check("exec keep string", "select '#x' from t", com.dbdesk.core.SqlComments.executable("select '#x' from t", o));
+        check("exec mid hash kept", "select a#b from t", com.dbdesk.core.SqlComments.executable("select a#b from t", o));
+        check("split hash oracle", "1", String.valueOf(SqlSplitter.split("#설명; 이건 주석\nselect 1 from dual", o, true).size()));
+        check("strip leading", "select 1", com.dbdesk.core.SqlComments.stripLeading("#설명\n-- 또\nselect 1", o));
     }
 
     static void objectInfo() {
