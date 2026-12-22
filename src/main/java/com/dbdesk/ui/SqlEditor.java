@@ -24,13 +24,16 @@ import java.awt.event.MouseEvent;
 import java.awt.geom.Rectangle2D;
 import java.text.AttributedCharacterIterator;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * SQL 에디터. RSyntaxTextArea 에 열(블록) 편집과 줄 편집(복제/삭제/이동)을 더한다.
  *
  * <p>열 편집: Alt+마우스 끌기, 가운데 버튼 끌기, 또는 열 편집 모드(Alt+Shift+Insert)에서 그냥 끌기/Shift+방향키.
  * 열을 잡은 뒤 방향키를 누르면 여러 줄의 캐럿이 함께 움직인다. Esc 나 클릭으로 끝낸다.
+ * Ctrl(+Shift)+좌우는 줄마다 자기 단어만큼 움직이므로 줄마다 칸이 달라질 수 있다.
  * 선택된 사각형의 모든 줄에 같은 글자가 입력·삭제되고, 복사/붙여넣기도 사각형 단위로 된다.</p>
  */
 public class SqlEditor extends RSyntaxTextArea {
@@ -40,6 +43,8 @@ public class SqlEditor extends RSyntaxTextArea {
     private boolean dragging;
     private boolean altMouse;            // Alt 를 누른 채 마우스를 썼음 (Alt 를 뗄 때 메뉴가 열리지 않게)
     private int anchorLine, anchorCol, caretLine, caretCol;
+    /** 줄마다 칸이 다른 열 선택: 줄 → {고정 칸, 캐럿 칸}. null 이면 사각형 (anchorCol, caretCol). */
+    private Map<Integer, int[]> ragged;
     private Object blockTag;
     private Runnable modeListener = () -> { };
 
@@ -106,7 +111,133 @@ public class SqlEditor extends RSyntaxTextArea {
         return Math.max(anchorCol, caretCol);
     }
 
+    private int left(int line) {
+        int[] p = ragged == null ? null : ragged.get(line);
+        return p == null ? left() : Math.min(p[0], p[1]);
+    }
+
+    private int right(int line) {
+        int[] p = ragged == null ? null : ragged.get(line);
+        return p == null ? right() : Math.max(p[0], p[1]);
+    }
+
+    private int caretColOf(int line) {
+        int[] p = ragged == null ? null : ragged.get(line);
+        return p == null ? caretCol : p[1];
+    }
+
+    private boolean hasBlockSelection() {
+        for (int line = top(); line <= bottom(); line++) if (left(line) != right(line)) return true;
+        return false;
+    }
+
+    /** 줄마다 칸을 따로 두기 시작한다. */
+    private void toRagged() {
+        if (ragged != null) return;
+        ragged = new HashMap<>();
+        for (int line = top(); line <= bottom(); line++) {
+            int len = lineLen(line);
+            ragged.put(line, new int[]{Math.min(anchorCol, len), Math.min(caretCol, len)});
+        }
+        syncRagged();
+    }
+
+    /** 범위 밖 줄을 버리고, 대표 칸(anchorCol, caretCol)을 캐럿 줄에 맞춘다. */
+    private void syncRagged() {
+        if (ragged == null) return;
+        ragged.keySet().removeIf(l -> l < top() || l > bottom());
+        int[] p = ragged.get(caretLine);
+        if (p != null) {
+            anchorCol = p[0];
+            caretCol = p[1];
+        }
+    }
+
+    /** 편집 뒤: 각 줄의 캐럿을 cols 칸으로 모은다 (선택 없음). */
+    private void collapseTo(java.util.function.IntUnaryOperator cols) {
+        if (ragged == null) {
+            anchorCol = caretCol = cols.applyAsInt(caretLine);
+        } else {
+            for (Map.Entry<Integer, int[]> e : ragged.entrySet()) {
+                int c = cols.applyAsInt(e.getKey());
+                e.setValue(new int[]{c, c});
+            }
+            syncRagged();
+        }
+        repaint();
+    }
+
+    /** 캐럿을 줄마다 옮긴다. extend 면 선택을 늘리고, 아니면 선택 없이 옮긴다. */
+    private void moveEach(java.util.function.IntBinaryOperator target, boolean extend) {
+        toRagged();
+        for (Map.Entry<Integer, int[]> e : ragged.entrySet()) {
+            int line = e.getKey();
+            int c = clamp(target.applyAsInt(line, e.getValue()[1]), 0, lineLen(line));
+            e.setValue(new int[]{extend ? e.getValue()[0] : c, c});
+        }
+        syncRagged();
+        moveCaret(caretLine, caretCol);
+    }
+
+    /** 줄 안에서 다음/이전 단어 경계 칸. 오른쪽은 단어 끝, 왼쪽은 단어 처음. */
+    private int wordCol(int line, int col, int dir) {
+        String s;
+        try {
+            s = getText(getLineStartOffset(line), lineLen(line));
+        } catch (BadLocationException e) {
+            return col;
+        }
+        int i = clamp(col, 0, s.length());
+        if (dir > 0) {
+            while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++;
+            if (i < s.length()) {
+                int k = charKind(s.charAt(i));
+                while (i < s.length() && charKind(s.charAt(i)) == k) i++;
+            }
+        } else {
+            while (i > 0 && Character.isWhitespace(s.charAt(i - 1))) i--;
+            if (i > 0) {
+                int k = charKind(s.charAt(i - 1));
+                while (i > 0 && charKind(s.charAt(i - 1)) == k) i--;
+            }
+        }
+        return i;
+    }
+
+    private static int charKind(char c) {
+        if (Character.isWhitespace(c)) return 0;
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$' || c == '#' ? 1 : 2;
+    }
+
+    /** 열 선택의 캐럿 쪽 줄을 dLine 만큼 옮겨 선택 줄 수를 바꾼다. */
+    private void extendLines(int dLine) {
+        int from = caretLine;
+        int to = clamp(caretLine + dLine, 0, getLineCount() - 1);
+        if (ragged != null) {
+            int[] src = ragged.get(from);
+            for (int l = Math.min(from, to); l <= Math.max(from, to); l++) {
+                int len = lineLen(l);
+                if (!ragged.containsKey(l)) ragged.put(l, new int[]{Math.min(src[0], len), Math.min(src[1], len)});
+            }
+        }
+        caretLine = to;
+        syncRagged();
+        moveCaret(caretLine, caretCol);
+    }
+
+    /** 열 선택이 없으면 지금 선택(또는 캐럿)에서 시작한다. */
+    private void ensureBlock() {
+        if (block) return;
+        if (getSelectionStart() != getSelectionEnd()) {
+            selectionToBlock();
+        } else {
+            int[] lc = caretLineCol();
+            startBlock(lc[0], lc[1]);
+        }
+    }
+
     private void startBlock(int line, int col) {
+        ragged = null;
         anchorLine = caretLine = line;
         anchorCol = caretCol = col;
         if (!block) {
@@ -127,6 +258,7 @@ public class SqlEditor extends RSyntaxTextArea {
     public void exitBlock() {
         if (!block) return;
         block = false;
+        ragged = null;
         dragging = false;
         if (blockTag != null) getHighlighter().removeHighlight(blockTag);
         blockTag = null;
@@ -156,9 +288,20 @@ public class SqlEditor extends RSyntaxTextArea {
     /** 사각형 전체를 위/아래로 한 줄 옮긴다. 문서 끝에 닿으면 그대로 둔다. */
     private void shiftBlock(int dLine) {
         if (top() + dLine < 0 || bottom() + dLine > getLineCount() - 1) return;
+        if (ragged != null) {
+            Map<Integer, int[]> moved = new HashMap<>();
+            for (Map.Entry<Integer, int[]> e : ragged.entrySet()) {
+                int line = e.getKey() + dLine;
+                int c = Math.min(e.getValue()[1], lineLen(line));
+                moved.put(line, new int[]{c, c});
+            }
+            ragged = moved;
+        }
         anchorLine += dLine;
+        caretLine += dLine;
         anchorCol = caretCol;
-        moveCaret(caretLine + dLine, caretCol);
+        syncRagged();
+        moveCaret(caretLine, caretCol);
     }
 
     private static int clamp(int v, int a, int b) {
@@ -238,17 +381,16 @@ public class SqlEditor extends RSyntaxTextArea {
 
     /** Shift+Alt+방향키: 열 선택 늘리기 (선택이 없으면 캐럿에서 시작). */
     public void extendBlock(int dLine, int dCol) {
-        if (!block) {
-            int[] lc = caretLineCol();
-            startBlock(lc[0], lc[1]);
+        ensureBlock();
+        if (dLine != 0) extendLines(dLine);
+        if (dCol != 0) {
+            if (ragged != null) moveEach((line, c) -> c + dCol, true);
+            else moveCaret(caretLine, caretCol + dCol);
         }
-        moveCaret(caretLine + dLine, caretCol + dCol);
     }
 
     /** 사각형 각 줄의 [l, r) 를 지우고 그 자리에 text 를 넣는다 (아래 줄부터). */
     private void replaceBlock(List<String> texts) {
-        int l = left();
-        int r = right();
         int t = top();
         int b = bottom();
         Document doc = getDocument();
@@ -256,6 +398,8 @@ public class SqlEditor extends RSyntaxTextArea {
         try {
             for (int line = b; line >= t; line--) {
                 String text = texts.size() == 1 ? texts.get(0) : line - t < texts.size() ? texts.get(line - t) : "";
+                int l = left(line);
+                int r = right(line);
                 int len = lineLen(line);
                 int s = getLineStartOffset(line);
                 int a = Math.min(l, len);
@@ -274,46 +418,43 @@ public class SqlEditor extends RSyntaxTextArea {
     }
 
     private void blockType(String s) {
-        int l = left();
         List<String> one = new ArrayList<>();
         one.add(s);
         replaceBlock(one);
-        anchorCol = caretCol = l + s.length();
-        repaint();
+        collapseTo(line -> left(line) + s.length());
     }
 
     private void blockBackspace() {
-        if (left() != right()) {
+        if (hasBlockSelection()) {
             blockType("");
             return;
         }
-        int c = left();
-        if (c == 0) return;
+        if (ragged == null && left() == 0) return;
         Document doc = getDocument();
         beginAtomicEdit();
         try {
             for (int line = bottom(); line >= top(); line--) {
-                if (lineLen(line) >= c) doc.remove(getLineStartOffset(line) + c - 1, 1);
+                int c = left(line);
+                if (c > 0 && lineLen(line) >= c) doc.remove(getLineStartOffset(line) + c - 1, 1);
             }
         } catch (BadLocationException ignored) {
             // 무시
         } finally {
             endAtomicEdit();
         }
-        anchorCol = caretCol = c - 1;
-        repaint();
+        collapseTo(line -> Math.max(0, left(line) - 1));
     }
 
     private void blockDelete() {
-        if (left() != right()) {
+        if (hasBlockSelection()) {
             blockType("");
             return;
         }
-        int c = left();
         Document doc = getDocument();
         beginAtomicEdit();
         try {
             for (int line = bottom(); line >= top(); line--) {
+                int c = left(line);
                 if (lineLen(line) > c) doc.remove(getLineStartOffset(line) + c, 1);
             }
         } catch (BadLocationException ignored) {
@@ -329,8 +470,8 @@ public class SqlEditor extends RSyntaxTextArea {
         StringBuilder sb = new StringBuilder();
         for (int line = top(); line <= bottom(); line++) {
             int len = lineLen(line);
-            int a = Math.min(left(), len);
-            int e = Math.min(right(), len);
+            int a = Math.min(left(line), len);
+            int e = Math.min(right(line), len);
             try {
                 if (line > top()) sb.append('\n');
                 sb.append(getText(getLineStartOffset(line) + a, e - a));
@@ -347,7 +488,7 @@ public class SqlEditor extends RSyntaxTextArea {
             super.copy();
             return;
         }
-        if (left() == right()) return;
+        if (!hasBlockSelection()) return;
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(blockText()), null);
     }
 
@@ -357,7 +498,7 @@ public class SqlEditor extends RSyntaxTextArea {
             super.cut();
             return;
         }
-        if (!isEditable() || left() == right()) return;
+        if (!isEditable() || !hasBlockSelection()) return;
         copy();
         blockType("");
     }
@@ -389,18 +530,26 @@ public class SqlEditor extends RSyntaxTextArea {
         // 여러 줄: 줄 수가 사각형보다 많으면 아래로 늘린다 (문서 끝까지)
         if (lines.length > bottom() - top() + 1) {
             int newBottom = Math.min(getLineCount() - 1, top() + lines.length - 1);
+            if (ragged != null) {
+                int[] src = ragged.get(bottom());
+                for (int line = bottom() + 1; line <= newBottom; line++) {
+                    int c = Math.min(Math.min(src[0], src[1]), lineLen(line));
+                    ragged.put(line, new int[]{c, c});
+                }
+            }
             if (anchorLine >= caretLine) anchorLine = newBottom; else caretLine = newBottom;
         }
-        int l = left();
+        int t = top();
         List<String> list = new ArrayList<>();
-        int max = 0;
-        for (String s : lines) {
-            list.add(s);
-            max = Math.max(max, s.length());
-        }
+        for (String s : lines) list.add(s);
         replaceBlock(list);
-        anchorCol = caretCol = l + lines[Math.min(lines.length, bottom() - top() + 1) - 1].length();
-        repaint();
+        if (ragged == null) {
+            int l = left();
+            anchorCol = caretCol = l + lines[Math.min(lines.length, bottom() - top() + 1) - 1].length();
+            repaint();
+        } else {
+            collapseTo(line -> left(line) + (line - t < list.size() ? list.get(line - t).length() : 0));
+        }
     }
 
     @Override
@@ -412,6 +561,14 @@ public class SqlEditor extends RSyntaxTextArea {
             return;
         }
         if (block && handleBlockKey(e)) {
+            e.consume();
+            return;
+        }
+        int shiftCtrl = InputEvent.SHIFT_DOWN_MASK | InputEvent.CTRL_DOWN_MASK;
+        if (!block && columnMode && e.getID() == KeyEvent.KEY_PRESSED && e.getModifiersEx() == shiftCtrl
+                && (e.getKeyCode() == KeyEvent.VK_LEFT || e.getKeyCode() == KeyEvent.VK_RIGHT)) {
+            ensureBlock();
+            handleBlockKey(e);
             e.consume();
             return;
         }
@@ -464,8 +621,14 @@ public class SqlEditor extends RSyntaxTextArea {
                 case KeyEvent.VK_LEFT:
                 case KeyEvent.VK_RIGHT: {
                     int d = k == KeyEvent.VK_LEFT ? -1 : 1;
-                    if (shift) moveCaret(caretLine, caretCol + d);
-                    else {
+                    if (shift) extendBlock(0, d);
+                    else if (ragged != null) {
+                        boolean sel = hasBlockSelection();
+                        collapseTo(line -> sel ? (d < 0 ? left(line) : right(line))
+                                : clamp(left(line) + d, 0, lineLen(line)));
+                        if (anchorLine == caretLine) exitBlock();
+                        else moveCaret(caretLine, caretCol);
+                    } else {
                         int c = Math.max(0, (d < 0 ? left() : right()) + (left() == right() ? d : 0));
                         anchorCol = caretCol = c;
                         if (anchorLine == caretLine) exitBlock(); // 한 줄뿐이면 보통 캐럿으로
@@ -476,7 +639,7 @@ public class SqlEditor extends RSyntaxTextArea {
                 case KeyEvent.VK_UP:
                 case KeyEvent.VK_DOWN:
                     if (shift) {
-                        moveCaret(caretLine + (k == KeyEvent.VK_UP ? -1 : 1), caretCol);
+                        extendLines(k == KeyEvent.VK_UP ? -1 : 1);
                         return true;
                     }
                     if (anchorLine == caretLine) { // 한 줄뿐이면 보통 캐럿 이동
@@ -486,12 +649,17 @@ public class SqlEditor extends RSyntaxTextArea {
                     shiftBlock(k == KeyEvent.VK_UP ? -1 : 1);
                     return true;
                 case KeyEvent.VK_HOME:
-                    if (shift) moveCaret(caretLine, 0); else {
+                    if (ragged != null) moveEach((line, c) -> 0, shift);
+                    else if (shift) moveCaret(caretLine, 0); else {
                         anchorCol = caretCol = 0;
                         repaint();
                     }
                     return true;
                 case KeyEvent.VK_END: {
+                    if (ragged != null) {
+                        moveEach((line, c) -> lineLen(line), shift);
+                        return true;
+                    }
                     int max = 0;
                     for (int line = top(); line <= bottom(); line++) max = Math.max(max, lineLen(line));
                     if (shift) moveCaret(caretLine, max); else {
@@ -512,6 +680,31 @@ public class SqlEditor extends RSyntaxTextArea {
                     return false;
                 default:
                     return false; // 글자 키는 KEY_TYPED 에서 처리
+            }
+        }
+        boolean ctrl = mods == InputEvent.CTRL_DOWN_MASK;
+        boolean ctrlShift = mods == (InputEvent.CTRL_DOWN_MASK | InputEvent.SHIFT_DOWN_MASK);
+        if (ctrl || ctrlShift) {
+            switch (k) {
+                case KeyEvent.VK_LEFT:
+                case KeyEvent.VK_RIGHT: { // 줄마다 단어 단위
+                    int d = k == KeyEvent.VK_LEFT ? -1 : 1;
+                    moveEach((line, c) -> wordCol(line, c, d), ctrlShift);
+                    return true;
+                }
+                case KeyEvent.VK_UP:
+                case KeyEvent.VK_DOWN:
+                    if (ctrlShift) extendLines(k == KeyEvent.VK_UP ? -1 : 1);
+                    return ctrlShift; // Ctrl+위/아래는 화면만 스크롤
+                case KeyEvent.VK_HOME:
+                case KeyEvent.VK_END:
+                    if (ctrlShift) {
+                        extendLines(k == KeyEvent.VK_HOME ? -getLineCount() : getLineCount());
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
             }
         }
         // 복사/잘라내기/붙여넣기는 copy()/cut()/paste() 재정의로 처리된다
@@ -550,10 +743,13 @@ public class SqlEditor extends RSyntaxTextArea {
         if (e.getID() == MouseEvent.MOUSE_PRESSED && !e.isPopupTrigger()) {
             boolean alt = (e.getModifiersEx() & InputEvent.ALT_DOWN_MASK) != 0;
             altMouse = alt && left;
-            if ((left && (alt || columnMode) && e.getClickCount() == 1) || middle) {
+            // Shift(+Ctrl)+클릭/끌기: 새로 시작하지 않고 지금 열 선택을 거기까지 늘린다
+            boolean shiftClick = left && (block || columnMode) && (e.getModifiersEx() & InputEvent.SHIFT_DOWN_MASK) != 0;
+            if (shiftClick || (left && (alt || columnMode) && e.getClickCount() == 1) || middle) {
                 requestFocusInWindow();
                 int[] lc = lineColAt(e.getPoint());
-                startBlock(lc[0], lc[1]);
+                if (shiftClick) extendTo(lc[0], lc[1]);
+                else startBlock(lc[0], lc[1]);
                 dragging = true;
                 e.consume();
                 return;
@@ -577,11 +773,21 @@ public class SqlEditor extends RSyntaxTextArea {
         super.processMouseEvent(e);
     }
 
+    /** 마우스 위치까지 사각형으로 늘린다. */
+    private void extendTo(int line, int col) {
+        ensureBlock();
+        if (ragged != null) {
+            anchorCol = ragged.get(anchorLine)[0];
+            ragged = null;
+        }
+        moveCaret(line, col);
+    }
+
     @Override
     protected void processMouseMotionEvent(MouseEvent e) {
         if (dragging && e.getID() == MouseEvent.MOUSE_DRAGGED) {
             int[] lc = lineColAt(e.getPoint());
-            moveCaret(lc[0], lc[1]);
+            extendTo(lc[0], lc[1]);
             e.consume();
             return;
         }
@@ -608,14 +814,14 @@ public class SqlEditor extends RSyntaxTextArea {
                     continue;
                 }
                 if (clip != null && (y > clip.y + clip.height || y + lh < clip.y)) continue;
-                int x1 = xOf(line, left());
-                int x2 = xOf(line, right());
+                int x1 = xOf(line, left(line));
+                int x2 = xOf(line, right(line));
                 if (x2 > x1) {
                     g2.setColor(sel);
                     g2.fillRect(x1, y, x2 - x1, lh);
                 }
                 g2.setColor(caret);
-                int cx = xOf(line, caretCol);
+                int cx = xOf(line, caretColOf(line));
                 g2.fillRect(cx, y, 2, lh);
             }
         }

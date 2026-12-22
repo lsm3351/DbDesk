@@ -96,6 +96,8 @@
   열 편집 Alt+드래그 (또는 가운데 버튼 드래그) = 사각형 선택
           Alt+Shift+Insert 열 편집 모드 켜기/끄기 (켜면 그냥 드래그, Shift+방향키로 열 선택)
           열을 잡은 뒤 방향키: 여러 줄의 커서가 함께 이동 (Esc 또는 클릭으로 끝냄)
+          Ctrl+Shift+←/→: 줄마다 단어 단위로 선택 (Shift 없이 누르면 단어 단위 이동)
+          Shift+클릭: 지금 열 선택을 클릭한 곳까지 늘림
           Ctrl+Alt+Shift+방향키 = 열 선택 늘리기
           열 선택 중: 입력/Backspace/Delete/붙여넣기가 모든 줄에 같이 적용, Esc 로 끝
   찾기    Ctrl+F 찾기   Ctrl+R 바꾸기   F3 / Shift+F3 다음/이전   Ctrl+G 줄로 이동

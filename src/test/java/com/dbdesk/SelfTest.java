@@ -64,6 +64,17 @@ public class SelfTest {
         check("col sel left", "열|aXbcd/aXbcd/abcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 3, "LEFT", "X"));
         check("col sel down", "열|abcd/abcXd/abcXd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 3, "DOWN", "X"));
         check("col shift down", "열|aXbcd/aXbcd/aXbcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "shift DOWN", "X"));
+        String w = "a = 1\nabcd = 2\nab = 3";
+        check("col word sel", "열|X = 1/X = 2/X = 3", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 2, 0, "ctrl shift RIGHT", "X"));
+        check("col word move", "열|aX = 1/abcdX = 2/abX = 3", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 2, 0, "ctrl RIGHT", "X"));
+        check("col word twice", "열|X 1/X 2/X 3", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 2, 0, "ctrl shift RIGHT", "ctrl shift RIGHT", "X"));
+        check("col word back", "열|X = 1/abcX = 2/abX = 3", com.dbdesk.ui.TestAccess.columnEdit("a = 1\nabcd = 2\nabx = 3", 0, 0, 2, 0, "ctrl RIGHT", "shift LEFT", "X"));
+        check("col word left", "열|X = 1/X = 2/X = 3", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 2, 0, "ctrl RIGHT", "ctrl shift LEFT", "X"));
+        check("col word grow", "열|X = 1/Xcd = 2/ab = 3", com.dbdesk.ui.TestAccess.columnEdit("ab = 1\nabcd = 2\nab = 3", 0, 0, 0, 0, "ctrl shift RIGHT", "shift DOWN", "X"));
+        check("col word bs", "열| = 1/abc = 2/a = 3", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 2, 0, "ctrl RIGHT", "BACK_SPACE"));
+        check("col word del", "열|a= 1/abcd= 2/ab= 3", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 2, 0, "ctrl RIGHT", "DELETE"));
+        check("col word end", "열|a = 1,/abcd = 2,/ab = 3,", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 2, 0, "ctrl RIGHT", "END", ","));
+        check("col ctrl shift down", "열|Xa = 1/Xabcd = 2/Xab = 3", com.dbdesk.ui.TestAccess.columnEdit(w, 0, 0, 1, 0, "ctrl shift DOWN", "X"));
         check("col esc", "끝|abcd/abcd/abcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "ESCAPE"));
     }
 
