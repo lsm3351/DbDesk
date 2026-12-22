@@ -29,7 +29,8 @@ import java.util.List;
 /**
  * SQL 에디터. RSyntaxTextArea 에 열(블록) 편집과 줄 편집(복제/삭제/이동)을 더한다.
  *
- * <p>열 편집: Alt+마우스 끌기, 가운데 버튼 끌기, Shift+Alt+방향키, 또는 열 편집 모드에서 그냥 끌기.
+ * <p>열 편집: Alt+마우스 끌기, 가운데 버튼 끌기, 또는 열 편집 모드(Alt+Shift+Insert)에서 그냥 끌기/Shift+방향키.
+ * 열을 잡은 뒤 방향키를 누르면 여러 줄의 캐럿이 함께 움직인다. Esc 나 클릭으로 끝낸다.
  * 선택된 사각형의 모든 줄에 같은 글자가 입력·삭제되고, 복사/붙여넣기도 사각형 단위로 된다.</p>
  */
 public class SqlEditor extends RSyntaxTextArea {
@@ -37,6 +38,7 @@ public class SqlEditor extends RSyntaxTextArea {
     private boolean columnMode;          // 켜 두면 그냥 끌어도 열 선택
     private boolean block;               // 열 선택 중
     private boolean dragging;
+    private boolean altMouse;            // Alt 를 누른 채 마우스를 썼음 (Alt 를 뗄 때 메뉴가 열리지 않게)
     private int anchorLine, anchorCol, caretLine, caretCol;
     private Object blockTag;
     private Runnable modeListener = () -> { };
@@ -56,7 +58,24 @@ public class SqlEditor extends RSyntaxTextArea {
     public void setColumnMode(boolean on) {
         columnMode = on;
         if (!on) exitBlock();
+        else if (!block && getSelectionStart() != getSelectionEnd()) selectionToBlock();
         modeListener.run();
+    }
+
+    /** 보통 선택을 같은 시작/끝의 사각형으로 바꾼다. */
+    private void selectionToBlock() {
+        try {
+            int dot = getCaret().getDot();
+            int mark = getCaret().getMark();
+            int ml = getLineOfOffset(mark);
+            int mc = mark - getLineStartOffset(ml);
+            int dl = getLineOfOffset(dot);
+            int dc = dot - getLineStartOffset(dl);
+            startBlock(ml, mc);
+            moveCaret(dl, dc);
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
     }
 
     public void toggleColumnMode() {
@@ -132,6 +151,14 @@ public class SqlEditor extends RSyntaxTextArea {
             // 무시
         }
         repaint();
+    }
+
+    /** 사각형 전체를 위/아래로 한 줄 옮긴다. 문서 끝에 닿으면 그대로 둔다. */
+    private void shiftBlock(int dLine) {
+        if (top() + dLine < 0 || bottom() + dLine > getLineCount() - 1) return;
+        anchorLine += dLine;
+        anchorCol = caretCol;
+        moveCaret(caretLine + dLine, caretCol);
     }
 
     private static int clamp(int v, int a, int b) {
@@ -378,6 +405,12 @@ public class SqlEditor extends RSyntaxTextArea {
 
     @Override
     protected void processKeyEvent(KeyEvent e) {
+        // Alt+끌기 뒤에 Alt 를 떼면 메뉴바가 선택돼 방향키가 메뉴로 가므로 막는다
+        if (altMouse && e.getID() == KeyEvent.KEY_RELEASED && e.getKeyCode() == KeyEvent.VK_ALT) {
+            altMouse = false;
+            e.consume();
+            return;
+        }
         if (block && handleBlockKey(e)) {
             e.consume();
             return;
@@ -435,7 +468,8 @@ public class SqlEditor extends RSyntaxTextArea {
                     else {
                         int c = Math.max(0, (d < 0 ? left() : right()) + (left() == right() ? d : 0));
                         anchorCol = caretCol = c;
-                        repaint();
+                        if (anchorLine == caretLine) exitBlock(); // 한 줄뿐이면 보통 캐럿으로
+                        else moveCaret(caretLine, c);
                     }
                     return true;
                 }
@@ -445,8 +479,12 @@ public class SqlEditor extends RSyntaxTextArea {
                         moveCaret(caretLine + (k == KeyEvent.VK_UP ? -1 : 1), caretCol);
                         return true;
                     }
-                    exitBlock();
-                    return false;
+                    if (anchorLine == caretLine) { // 한 줄뿐이면 보통 캐럿 이동
+                        exitBlock();
+                        return false;
+                    }
+                    shiftBlock(k == KeyEvent.VK_UP ? -1 : 1);
+                    return true;
                 case KeyEvent.VK_HOME:
                     if (shift) moveCaret(caretLine, 0); else {
                         anchorCol = caretCol = 0;
@@ -511,6 +549,7 @@ public class SqlEditor extends RSyntaxTextArea {
         boolean middle = SwingUtilities.isMiddleMouseButton(e);
         if (e.getID() == MouseEvent.MOUSE_PRESSED && !e.isPopupTrigger()) {
             boolean alt = (e.getModifiersEx() & InputEvent.ALT_DOWN_MASK) != 0;
+            altMouse = alt && left;
             if ((left && (alt || columnMode) && e.getClickCount() == 1) || middle) {
                 requestFocusInWindow();
                 int[] lc = lineColAt(e.getPoint());

@@ -32,6 +32,7 @@ public class SelfTest {
         folders();
         objectInfo();
         sqlComments();
+        columnEdit();
         if (h2Available()) h2(); else System.out.println("  (H2 not found in lib-test: DB tests skipped)");
         System.out.println("  self test: " + passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);
@@ -51,6 +52,19 @@ public class SelfTest {
         List<String> out = new java.util.ArrayList<>();
         for (SqlSplitter.Stmt s : l) out.add(s.sql);
         return out;
+    }
+
+    static void columnEdit() {
+        String t = "abcd\nabcd\nabcd\nabcd";
+        check("col type", "열|aXbcd/aXbcd/abcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "X"));
+        check("col down keeps", "열|abcd/aXbcd/aXbcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "DOWN", "X"));
+        check("col up keeps", "열|abcd/aXbcd/aXbcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 2, 1, 3, 1, "UP", "X"));
+        check("col up at top", "열|aXbcd/aXbcd/abcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "UP", "X"));
+        check("col right", "열|abXcd/abXcd/abcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "RIGHT", "X"));
+        check("col sel left", "열|aXbcd/aXbcd/abcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 3, "LEFT", "X"));
+        check("col sel down", "열|abcd/abcXd/abcXd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 3, "DOWN", "X"));
+        check("col shift down", "열|aXbcd/aXbcd/aXbcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "shift DOWN", "X"));
+        check("col esc", "끝|abcd/abcd/abcd/abcd", com.dbdesk.ui.TestAccess.columnEdit(t, 0, 1, 1, 1, "ESCAPE"));
     }
 
     static void sqlComments() {

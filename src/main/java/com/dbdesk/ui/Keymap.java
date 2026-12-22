@@ -115,7 +115,7 @@ public final class Keymap {
         def(MOVE_DOWN, "편집", "줄 아래로 이동", "alt DOWN", e);
         def(SELECT_STMT, "편집", "현재 문장 선택", "ctrl shift A", e);
         def(INFO, "편집", "커서 위치 테이블/컬럼 정보 보기", "F2", e);
-        def(COL_MODE, "열 편집", "열 편집 모드 켜기/끄기 (켜면 끌기·Shift+방향키 = 열 선택)", "alt C", e);
+        def(COL_MODE, "열 편집", "열 편집 모드 켜기/끄기 (켜면 끌기·Shift+방향키 = 열 선택)", "alt shift INSERT", e);
         def(COL_UP, "열 편집", "열 선택 위로 늘리기", "ctrl alt shift UP", e);
         def(COL_DOWN, "열 편집", "열 선택 아래로 늘리기", "ctrl alt shift DOWN", e);
         def(COL_LEFT, "열 편집", "열 선택 왼쪽으로 늘리기", "ctrl alt shift LEFT", e);
