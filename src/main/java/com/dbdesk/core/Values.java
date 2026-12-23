@@ -131,6 +131,8 @@ public final class Values {
             if (db == DbType.POSTGRESQL) return "'\\x" + sb + "'::bytea";
             return "X'" + sb + "'";
         }
-        return "'" + v.toString().replace("'", "''") + "'";
+        String s = v.toString();
+        if (db == DbType.MARIADB) s = s.replace("\\", "\\\\"); // MariaDB 는 문자열 안의 \ 를 이스케이프로 읽는다
+        return "'" + s.replace("'", "''") + "'";
     }
 }

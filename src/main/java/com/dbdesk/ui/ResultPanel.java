@@ -1,6 +1,9 @@
 package com.dbdesk.ui;
 
 import com.dbdesk.core.ResultData;
+import com.dbdesk.core.UpdateSql;
+import com.dbdesk.core.TableInfo;
+import com.dbdesk.core.MetaService;
 import com.dbdesk.core.SqlTables;
 import com.dbdesk.core.Values;
 
@@ -382,6 +385,8 @@ public class ResultPanel extends JPanel {
                 m.add(item("헤더 포함 복사", "Ctrl+Shift+C", () -> copy(true)));
                 m.add(item("컬럼명 복사", null, ResultPanel.this::copyColumnNames));
                 m.add(item("INSERT 문으로 복사", null, ResultPanel.this::copyInsert));
+                m.add(item("UPDATE 문으로 복사", "기본키를 조건으로, 나머지 컬럼을 모두 SET", () -> copyUpdate(false)));
+                m.add(item("UPDATE 문으로 복사 (선택한 컬럼만)", "선택한 셀의 컬럼만 SET", () -> copyUpdate(true)));
                 m.add(item("WHERE 조건으로 복사", null, ResultPanel.this::copyWhere));
                 m.addSeparator();
                 m.add(item("CSV 저장 (가져온 행)", null, () -> exportLoaded()));
@@ -477,6 +482,86 @@ public class ResultPanel extends JPanel {
             sb.append(head).append(String.join(", ", vals)).append(");\n");
         }
         Ui.copy(sb.toString());
+    }
+
+    private void copyUpdate(boolean selectedOnly) {
+        console.frame.status("UPDATE 문 만드는 중 ...");
+        buildUpdate(selectedOnly, r -> {
+            if (r.sql.isEmpty()) {
+                console.frame.status(" ");
+                showMessage(r.note);
+                return;
+            }
+            Ui.copy(r.sql);
+            console.frame.status("UPDATE 문 " + r.count + "개를 복사했습니다." + (r.note.isEmpty() ? "" : " " + r.note));
+        });
+    }
+
+    /** 선택한 행의 UPDATE 문. 기본키를 DB 에서 읽을 수 있으므로 백그라운드에서 만들고 화면 스레드로 돌려준다. */
+    void buildUpdate(boolean selectedOnly, java.util.function.Consumer<UpdateSql.Result> done) {
+        int[] rows = selectedModelRows();
+        int[] sel = selectedModelColumns();
+        if (rows.length == 0 || sel.length == 0) return;
+        List<Object[]> values = new ArrayList<>();
+        for (int r : rows) values.add(data.rows.get(r));
+        java.util.Set<Integer> set = null;
+        if (selectedOnly) {
+            set = new java.util.HashSet<>();
+            for (int c : sel) set.add(c);
+        }
+        java.util.Set<Integer> setCols = set;
+        MetaService meta = console.meta;
+        String cur = console.currentSchema();
+        Ui.bg(() -> makeUpdate(meta, cur, sel[0], setCols, values), done, err -> {
+            console.frame.status(" ");
+            Ui.error(this, "UPDATE 문 만들기 실패", err);
+        });
+    }
+
+    /** lead: 어느 테이블의 UPDATE 인지 정하는 컬럼 (조인 결과면 선택한 셀의 테이블). */
+    private UpdateSql.Result makeUpdate(MetaService meta, String cur, int lead, java.util.Set<Integer> set, List<Object[]> values)
+            throws java.sql.SQLException {
+        List<SqlTables.TableRef> refs = SqlTables.extract(data.sql, data.db);
+        String from = data.cols.get(lead).table;
+        for (ResultData.Col c : data.cols) if (from == null || from.isEmpty()) from = c.table;
+        boolean known = from != null && !from.isEmpty(); // Oracle 드라이버는 테이블을 알려 주지 않는다
+        SqlTables.TableRef ref = null;
+        if (known) {
+            for (SqlTables.TableRef r : refs) if (ref == null && from.equalsIgnoreCase(r.alias)) ref = r;
+            for (SqlTables.TableRef r : refs) if (ref == null && from.equalsIgnoreCase(r.name)) ref = r;
+        }
+        TableInfo t = updateTarget(meta, cur, lead, refs, ref, known ? from : null);
+        if (t == null) { // 목록을 읽은 뒤에 만든 테이블일 수 있으니 한 번 새로 읽는다
+            meta.invalidateSchema(cur);
+            for (SqlTables.TableRef r : refs) if (r.schema != null) meta.invalidateSchema(r.normSchema(data.db));
+            t = updateTarget(meta, cur, lead, refs, ref, known ? from : null);
+        }
+        if (ref == null && !refs.isEmpty()) ref = refs.get(0);
+        List<Integer> usable = new ArrayList<>();
+        for (int i = 0; i < data.cols.size(); i++) if (!known || from.equalsIgnoreCase(data.cols.get(i).table)) usable.add(i);
+        String table = t != null ? data.db.qualified(t.schema, t.name, cur) : ref == null ? data.db.quote(tableName())
+                : data.db.qualified(ref.normSchema(data.db), ref.normName(data.db), cur);
+        UpdateSql.Result r = UpdateSql.build(data.db, table, t == null ? new ArrayList<>() : meta.columns(t.schema, t.name),
+                data.cols, usable, set, values);
+        return !known && refs.size() > 1 ? r.withWarning("여러 테이블을 조회한 결과입니다. 이름이 같은 컬럼은 다른 테이블의 값일 수 있습니다.") : r;
+    }
+
+    /** UPDATE 할 테이블. from 은 드라이버가 알려 준 테이블 이름 (모르면 null). 못 찾으면 null. */
+    private TableInfo updateTarget(MetaService meta, String cur, int lead, List<SqlTables.TableRef> refs, SqlTables.TableRef ref, String from)
+            throws java.sql.SQLException {
+        ResultData.Col col = data.cols.get(lead);
+        if (from != null) {
+            TableInfo t = ref == null ? null : ObjectInfoPopup.tableOfRef(meta, data.db, cur, ref);
+            return t != null ? t : ObjectInfoPopup.findTable(meta, data.db, col.schema == null || col.schema.isEmpty() ? cur : col.schema, from);
+        }
+        TableInfo first = null;
+        for (SqlTables.TableRef r : refs) { // 선택한 컬럼이 있는 첫 테이블
+            TableInfo t = ObjectInfoPopup.tableOfRef(meta, data.db, cur, r);
+            if (t == null) continue;
+            if (first == null) first = t;
+            if (meta.columns(t.schema, t.name).stream().anyMatch(c -> c.name.equalsIgnoreCase(col.name))) return t;
+        }
+        return first;
     }
 
     private void copyWhere() {

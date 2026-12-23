@@ -180,7 +180,7 @@ final class ObjectInfoPopup {
         return null;
     }
 
-    private static TableInfo tableOfRef(MetaService meta, DbType db, String cur, SqlTables.TableRef r) throws SQLException {
+    static TableInfo tableOfRef(MetaService meta, DbType db, String cur, SqlTables.TableRef r) throws SQLException {
         String sc = r.schema == null ? cur : schemaOf(meta, db, r.schema);
         return findTable(meta, db, sc, r.name);
     }
@@ -195,7 +195,7 @@ final class ObjectInfoPopup {
         return s != null ? s : db.normalize(typed, false);
     }
 
-    private static TableInfo findTable(MetaService meta, DbType db, String schema, String name) throws SQLException {
+    static TableInfo findTable(MetaService meta, DbType db, String schema, String name) throws SQLException {
         if (schema == null || schema.isEmpty() || name == null) return null;
         TableInfo loose = null;
         for (TableInfo t : meta.tables(schema)) {

@@ -276,6 +276,30 @@ public class SelfTest {
             check("h2 comments via metadata", "[사번, 사원명, , ]",
                     "[" + d.cols.get(0).comment + ", " + d.cols.get(1).comment + ", " + d.cols.get(2).comment + ", " + d.cols.get(3).comment + "]");
 
+            ResultData u = new ResultData("select id, ename, hired, 1+1 as two from emp order by id", DbType.H2);
+            try (ResultSet rs = st.executeQuery(u.sql)) {
+                u.read(rs, 10);
+            }
+            List<Integer> all = java.util.Arrays.asList(0, 1, 2, 3);
+            com.dbdesk.core.UpdateSql.Result ur = com.dbdesk.core.UpdateSql.build(DbType.H2, "EMP", cols, u.cols, all, null, u.rows);
+            check("update by pk", "UPDATE EMP\nSET ENAME = '홍길동'\n  , HIRED = '2026-01-02 03:04:05'\nWHERE ID = 1;\n\n"
+                    + "UPDATE EMP\nSET ENAME = 'Kim'\n  , HIRED = NULL\nWHERE ID = 2;\n", ur.sql);
+            check("update selected col", "UPDATE EMP\nSET ENAME = '홍길동'\nWHERE ID = 1;\n", com.dbdesk.core.UpdateSql.build(DbType.H2, "EMP",
+                    cols, u.cols, all, Collections.singleton(1), u.rows.subList(0, 1)).sql);
+            check("update pk only refused", "", com.dbdesk.core.UpdateSql.build(DbType.H2, "EMP", cols, u.cols, all, Collections.singleton(0), u.rows).sql);
+            com.dbdesk.core.UpdateSql.Result np = com.dbdesk.core.UpdateSql.build(DbType.H2, "EMP", cols, u.cols, java.util.Arrays.asList(1, 2), Collections.singleton(1), u.rows.subList(1, 2));
+            check("update without pk", true, np.sql.startsWith("-- 주의") && np.sql.endsWith("WHERE ENAME = 'Kim'\n  AND HIRED IS NULL;\n"));
+            check("update outer join row", "1", String.valueOf(com.dbdesk.core.UpdateSql.build(DbType.H2, "EMP", cols, u.cols, all, null,
+                    java.util.Arrays.asList(u.rows.get(0), u.rows.get(0), new Object[]{null, null, null, 2})).count));
+            check("literal mariadb backslash", "'a\\\\b''c'", com.dbdesk.core.Values.literal("a\\b'c", DbType.MARIADB));
+            u.rows.get(1)[1] = "O'Kim";
+            for (String one : sqls(com.dbdesk.core.UpdateSql.build(DbType.H2, "EMP", cols, u.cols, all, null, u.rows).sql, DbType.H2, true)) st.executeUpdate(one);
+            try (ResultSet rs = st.executeQuery("select ename, (select ename from emp where id = 1), (select hired from emp where id = 1) from emp where id = 2")) {
+                rs.next();
+                check("update runs", "O'Kim/홍길동/2026-01-02 03:04:05.0", rs.getString(1) + "/" + rs.getString(2) + "/" + rs.getTimestamp(3));
+            }
+            st.executeUpdate("update emp set ename = 'Kim' where id = 2");
+
             // Oracle 처럼 드라이버가 테이블을 알려 주지 않는 경우: SQL 의 FROM 절로 찾는다
             for (ResultData.Col col : d.cols) {
                 col.table = "";
