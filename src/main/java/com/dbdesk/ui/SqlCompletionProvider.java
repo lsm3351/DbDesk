@@ -88,6 +88,7 @@ class SqlCompletionProvider extends DefaultCompletionProvider {
 
     @Override
     protected List<Completion> getCompletionsImpl(JTextComponent comp) {
+        console.beginCompletion();
         String entered = getAlreadyEnteredText(comp);
         List<String> path = path(comp, entered);
         List<Completion> out = new ArrayList<>();

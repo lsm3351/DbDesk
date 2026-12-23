@@ -11,28 +11,36 @@ import java.sql.SQLRecoverableException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 접속 하나의 메타데이터(스키마, 테이블, 컬럼, 코멘트, DDL) 조회.
  * 콘솔과 별도의 전용 커넥션을 쓰므로 쿼리 실행 중에도 트리와 코멘트를 읽을 수 있다. 결과는 캐시한다.
+ *
+ * <p>DB 에 다녀오는 일은 synchronized 로 한 번에 하나씩 하고, 캐시만 보는 메서드(cached..., isConnected, invalidate,
+ * close)는 잠금 없이 바로 돌아온다. 화면 스레드에서는 잠금 없는 것만 불러야 화면이 멈추지 않는다.</p>
  */
 public class MetaService {
     private final ConnectionInfo info;
-    private Connection conn;
-    private long lastUse;
-    private String currentSchema;
+    /** 서버가 이 시간 동안 아무 응답이 없으면 끊는다. */
+    private static final int NET_TIMEOUT_MS = 120_000;
 
-    private List<String> schemas;
-    private final Map<String, List<TableInfo>> tables = new HashMap<>();
-    private final Map<String, List<ColumnInfo>> columns = new HashMap<>();
-    private final Map<String, Map<String, String>> comments = new HashMap<>();
+    private volatile Connection conn;
+    private long lastUse;
+    private volatile String currentSchema;
+    /** invalidate 할 때마다 바뀐다. 그 전에 시작한 조회가 옛 내용을 캐시에 넣지 못하게 한다. */
+    private volatile int epoch;
+
+    private volatile List<String> schemas;
+    private final Map<String, List<TableInfo>> tables = new ConcurrentHashMap<>();
+    private final Map<String, List<ColumnInfo>> columns = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, String>> comments = new ConcurrentHashMap<>();
 
     public MetaService(ConnectionInfo info) {
         this.info = info;
@@ -51,10 +59,16 @@ public class MetaService {
     }
 
     private synchronized <T> T with(SqlFn<T> fn) throws SQLException {
+        long t0 = System.currentTimeMillis();
+        Connection c = connection();
         try {
-            return fn.apply(connection());
+            return fn.apply(c);
         } catch (SQLException e) {
-            if (!isConnError(e)) throw e;
+            // 사용자가 끊었거나(conn 이 바뀜) 오래 기다린 끝의 오류면 다시 시도하지 않는다
+            if (!isConnError(e) || conn != c || System.currentTimeMillis() - t0 > 10_000) {
+                if (isConnError(e) && conn == c) closeQuietly();
+                throw e;
+            }
             closeQuietly();
             return fn.apply(connection());
         }
@@ -62,15 +76,18 @@ public class MetaService {
 
     private synchronized Connection connection() throws SQLException {
         long now = System.currentTimeMillis();
-        if (conn != null && now - lastUse > 60_000) {
+        Connection old = conn;
+        if (old != null && now - lastUse > 60_000) {
             try {
-                if (!conn.isValid(3)) closeQuietly();
+                if (!old.isValid(3)) closeQuietly();
             } catch (SQLException e) {
                 closeQuietly();
             }
         }
-        if (conn == null || conn.isClosed()) {
+        old = conn;
+        if (old == null || old.isClosed()) {
             Connection c = DriverRegistry.connect(info);
+            Conns.networkTimeout(c, NET_TIMEOUT_MS);
             try {
                 c.setAutoCommit(true);
                 info.type.applySchema(c, info.defaultSchema);
@@ -80,9 +97,10 @@ public class MetaService {
                 throw e;
             }
             conn = c;
+            old = c;
         }
-        lastUse = now;
-        return conn;
+        lastUse = System.currentTimeMillis();
+        return old;
     }
 
     public static boolean isConnError(SQLException e) {
@@ -91,13 +109,17 @@ public class MetaService {
                 || e instanceof SQLNonTransientConnectionException;
     }
 
-    public synchronized boolean isConnected() {
+    public boolean isConnected() {
         return conn != null;
     }
 
-    public synchronized String currentSchema() throws SQLException {
-        connection();
-        return currentSchema == null ? "" : currentSchema;
+    public String currentSchema() throws SQLException {
+        String s = currentSchema;
+        if (s != null) return s;
+        synchronized (this) {
+            connection();
+            return currentSchema == null ? "" : currentSchema;
+        }
     }
 
     public synchronized String productInfo() throws SQLException {
@@ -107,9 +129,15 @@ public class MetaService {
         });
     }
 
-    public synchronized List<String> schemas() throws SQLException {
+    public List<String> schemas() throws SQLException {
+        List<String> s = schemas;
+        return s != null ? s : loadSchemas();
+    }
+
+    private synchronized List<String> loadSchemas() throws SQLException {
         if (schemas != null) return schemas;
-        schemas = with(c -> {
+        int ep = epoch;
+        List<String> list = with(c -> {
             SQLException last = null;
             for (String sql : info.type.schemasSql()) {
                 try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
@@ -124,19 +152,26 @@ public class MetaService {
         });
         // 현재 스키마가 목록에 없으면 (Oracle oracle_maintained 등) 추가
         String cur = currentSchema();
-        if (!cur.isEmpty() && !schemas.contains(cur)) {
-            List<String> l = new ArrayList<>(schemas);
+        if (!cur.isEmpty() && !list.contains(cur)) {
+            List<String> l = new ArrayList<>(list);
             l.add(0, cur);
-            schemas = l;
+            list = l;
         }
-        return schemas;
+        if (ep == epoch) schemas = list;
+        return list;
     }
 
     /** schema 가 null 이면 모든 스키마. */
-    public synchronized List<TableInfo> tables(String schema) throws SQLException {
+    public List<TableInfo> tables(String schema) throws SQLException {
+        List<TableInfo> cached = tables.get(schema == null ? "\u0000ALL" : schema);
+        return cached != null ? cached : loadTables(schema);
+    }
+
+    private synchronized List<TableInfo> loadTables(String schema) throws SQLException {
         String key = schema == null ? "\u0000ALL" : schema;
         List<TableInfo> cached = tables.get(key);
         if (cached != null) return cached;
+        int ep = epoch;
         List<TableInfo> list = with(c -> {
             try (PreparedStatement ps = c.prepareStatement(info.type.tablesSql(schema == null))) {
                 if (schema != null) ps.setString(1, schema);
@@ -153,20 +188,26 @@ public class MetaService {
                 return out;
             }
         });
-        tables.put(key, list);
+        if (ep == epoch) tables.put(key, list);
         return list;
     }
 
-    public synchronized List<ColumnInfo> columns(String schema, String table) throws SQLException {
+    public List<ColumnInfo> columns(String schema, String table) throws SQLException {
+        List<ColumnInfo> cached = columns.get(schema + "\u0000" + table);
+        return cached != null ? cached : loadColumns(schema, table);
+    }
+
+    private synchronized List<ColumnInfo> loadColumns(String schema, String table) throws SQLException {
         String key = schema + "\u0000" + table;
         List<ColumnInfo> cached = columns.get(key);
         if (cached != null) return cached;
+        int ep = epoch;
         List<ColumnInfo> list = readColumns(schema, table);
         if (list.isEmpty() && info.type == DbType.ORACLE) {
             String[] syn = resolveSynonym(schema, table);
             if (syn != null) list = readColumns(syn[0], syn[1]);
         }
-        columns.put(key, list);
+        if (ep == epoch) columns.put(key, list);
         return list;
     }
 
@@ -200,17 +241,23 @@ public class MetaService {
     }
 
     /** 컬럼 코멘트 (키: 대문자 컬럼명). 없는 테이블이면 빈 맵. */
-    public synchronized Map<String, String> comments(String schema, String table) throws SQLException {
+    public Map<String, String> comments(String schema, String table) throws SQLException {
         if (schema == null || schema.isEmpty()) schema = currentSchema();
+        Map<String, String> cached = comments.get(schema + "\u0000" + table);
+        return cached != null ? cached : loadComments(schema, table);
+    }
+
+    private synchronized Map<String, String> loadComments(String schema, String table) throws SQLException {
         String key = schema + "\u0000" + table;
         Map<String, String> cached = comments.get(key);
         if (cached != null) return cached;
+        int ep = epoch;
         Map<String, String> m = readComments(schema, table);
         if (m.isEmpty() && info.type == DbType.ORACLE) {
             String[] syn = resolveSynonym(schema, table);
             if (syn != null) m = readComments(syn[0], syn[1]);
         }
-        comments.put(key, m);
+        if (ep == epoch) comments.put(key, m);
         return m;
     }
 
@@ -387,14 +434,18 @@ public class MetaService {
         }
     }
 
-    /** 테이블 행 수. */
-    public synchronized long count(TableInfo t) throws SQLException {
+    /** 테이블 행 수. 오래 걸릴 수 있으므로 따로 접속해서 센다 (그동안 트리와 자동완성이 막히지 않게). */
+    public long count(TableInfo t, Stopper stop) throws SQLException {
         String sql = "SELECT COUNT(*) FROM " + info.type.quote(t.schema) + "." + info.type.quote(t.name);
-        return with(c -> {
-            try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-                return rs.next() ? rs.getLong(1) : 0L;
+        try (Connection c = DriverRegistry.connect(info)) {
+            stop.attach(c);
+            try (Statement st = c.createStatement()) {
+                stop.attach(st);
+                try (ResultSet rs = st.executeQuery(sql)) {
+                    return rs.next() ? rs.getLong(1) : 0L;
+                }
             }
-        });
+        }
     }
 
     private static String literal(String s) {
@@ -408,14 +459,16 @@ public class MetaService {
     }
 
     /** 캐시를 비운다 (트리 새로고침). */
-    public synchronized void invalidate() {
+    public void invalidate() {
+        epoch++;
         schemas = null;
         tables.clear();
         columns.clear();
         comments.clear();
     }
 
-    public synchronized void invalidateSchema(String schema) {
+    public void invalidateSchema(String schema) {
+        epoch++;
         tables.remove(schema);
         tables.remove("\u0000ALL");
         columns.keySet().removeIf(k -> k.startsWith(schema + "\u0000"));
@@ -423,28 +476,36 @@ public class MetaService {
     }
 
     private void closeQuietly() {
-        if (conn != null) {
-            try {
-                conn.close();
-            } catch (SQLException ignored) {
-                // 무시
-            }
-            conn = null;
-        }
+        Connection c = conn;
+        conn = null;
+        Conns.closeQuietly(c);
     }
 
-    public synchronized void close() {
-        closeQuietly();
+    /** 바로 돌아온다. 조회 중이면 연결을 끊어 멈춘다. */
+    public void close() {
+        Connection c = conn;
+        conn = null;
+        Conns.kill(null, c);
         invalidate();
     }
 
     /** 캐시된 테이블 목록 (없으면 빈 목록, 조회하지 않음). 자동완성에서 화면을 멈추지 않으려고 쓴다. */
-    public synchronized List<TableInfo> cachedTables(String schema) {
+    public List<TableInfo> cachedTables(String schema) {
         List<TableInfo> l = tables.get(schema);
         return l == null ? Collections.emptyList() : l;
     }
 
-    public synchronized List<ColumnInfo> cachedColumns(String schema, String table) {
+    /** 이미 읽은 스키마 목록 (없으면 null). */
+    public List<String> cachedSchemas() {
+        return schemas;
+    }
+
+    /** 테이블 목록을 이미 읽었는지 (빈 스키마도 읽었으면 true). */
+    public boolean hasTables(String schema) {
+        return tables.containsKey(schema);
+    }
+
+    public List<ColumnInfo> cachedColumns(String schema, String table) {
         return columns.get(schema + "\u0000" + table);
     }
 }

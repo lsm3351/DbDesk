@@ -62,12 +62,17 @@ public class ResultPanel extends JPanel {
     private final JButton more = new JButton();
     private final JButton all = new JButton("모두 가져오기");
     private final RowHeader rowHeader;
+    /** 표에 보여 주는 행 수. data.rows 는 실행 스레드가 늘리는 중일 수 있으므로 다 읽은 뒤에만 맞춘다. */
+    private int shown;
+    private final javax.swing.Timer filterTimer = new javax.swing.Timer(250, e -> applyFilter());
 
     ResultPanel(ConsolePanel console, ResultData data, String title) {
         super(new BorderLayout());
         this.console = console;
         this.data = data;
         this.title = title;
+        this.shown = data.rows.size();
+        filterTimer.setRepeats(false);
 
         table = new JTable(model) {
             @Override
@@ -107,9 +112,9 @@ public class ResultPanel extends JPanel {
         filter.putClientProperty("JTextField.placeholderText", "결과에서 찾기");
         filter.putClientProperty("JTextField.showClearButton", true);
         filter.getDocument().addDocumentListener(new DocumentListener() {
-            public void insertUpdate(DocumentEvent e) { applyFilter(); }
-            public void removeUpdate(DocumentEvent e) { applyFilter(); }
-            public void changedUpdate(DocumentEvent e) { applyFilter(); }
+            public void insertUpdate(DocumentEvent e) { filterTimer.restart(); }
+            public void removeUpdate(DocumentEvent e) { filterTimer.restart(); }
+            public void changedUpdate(DocumentEvent e) { filterTimer.restart(); }
         });
         more.addActionListener(e -> console.fetchMore(this, com.dbdesk.core.Settings.pageSize));
         all.addActionListener(e -> console.fetchMore(this, Integer.MAX_VALUE));
@@ -154,7 +159,7 @@ public class ResultPanel extends JPanel {
     final class Model extends AbstractTableModel {
         @Override
         public int getRowCount() {
-            return data.rows.size();
+            return shown;
         }
 
         @Override
@@ -222,7 +227,7 @@ public class ResultPanel extends JPanel {
     private void autoSize() {
         FontMetrics fm = table.getFontMetrics(table.getFont());
         FontMetrics bold = table.getFontMetrics(table.getFont().deriveFont(java.awt.Font.BOLD));
-        int sample = Math.min(data.rows.size(), 200);
+        int sample = Math.min(shown, 200);
         for (int vc = 0; vc < table.getColumnCount(); vc++) {
             TableColumn tc = table.getColumnModel().getColumn(vc);
             int mc = tc.getModelIndex();
@@ -310,20 +315,21 @@ public class ResultPanel extends JPanel {
 
     // ------------------------------------------------------------------ 상태
 
-    void rowsAdded(int count) {
-        int n = data.rows.size();
-        if (count > 0) model.fireTableRowsInserted(n - count, n - 1);
+    void rowsAdded() {
+        int old = shown;
+        shown = data.rows.size();
+        if (shown > old) model.fireTableRowsInserted(old, shown - 1);
         rowHeader.refresh();
         updateInfo();
     }
 
     void updateInfo() {
-        String s = String.format("%,d행", data.rows.size()) + (data.hasMore ? " (더 있음)" : "") + " · " + data.elapsedMs + " ms";
+        String s = String.format("%,d행", shown) + (data.hasMore ? " (더 있음)" : "") + " · " + data.elapsedMs + " ms";
         if (data.truncated) s += " · 최대 행 제한";
         info.setText(s);
         more.setText("더 가져오기 (+" + com.dbdesk.core.Settings.pageSize + ")");
-        more.setVisible(data.hasMore);
-        all.setVisible(data.hasMore);
+        more.setVisible(data.hasMore && data.cursorOpen());
+        all.setVisible(data.hasMore && data.cursorOpen());
     }
 
     private void applyFilter() {
@@ -394,7 +400,7 @@ public class ResultPanel extends JPanel {
 
     private void exportMenu(Component c) {
         JPopupMenu m = new JPopupMenu();
-        m.add(item("가져온 행만 (" + data.rows.size() + "행)", null, this::exportLoaded));
+        m.add(item("가져온 행만 (" + shown + "행)", null, this::exportLoaded));
         m.add(item("전체 다시 조회해서 저장", null, () -> console.exportAll(this)));
         m.show(c, 0, c.getHeight());
     }

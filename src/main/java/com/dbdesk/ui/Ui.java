@@ -8,6 +8,7 @@ import javax.swing.BorderFactory;
 import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JComponent;
+import javax.swing.JDialog;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -16,6 +17,7 @@ import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.UIManager;
 import java.awt.BorderLayout;
 import java.awt.Color;
@@ -27,6 +29,9 @@ import java.awt.event.ActionEvent;
 import java.sql.SQLException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -184,6 +189,47 @@ public final class Ui {
                 r.run();
             }
         });
+    }
+
+    /** 긴 작업 옆에 띄우는 [중지] 창 (다른 화면을 막지 않음). 누르면 바로 닫힌다. */
+    public static JDialog stopDialog(Component parent, String title, JLabel msg, Runnable onStop) {
+        JOptionPane pane = new JOptionPane(msg, JOptionPane.INFORMATION_MESSAGE, JOptionPane.DEFAULT_OPTION, null,
+                new Object[]{"중지"});
+        JDialog dlg = pane.createDialog(parent, title);
+        dlg.setModal(false);
+        pane.addPropertyChangeListener(JOptionPane.VALUE_PROPERTY, e -> {
+            if (pane.getValue() == null || pane.getValue() == JOptionPane.UNINITIALIZED_VALUE) return;
+            onStop.run();
+            dlg.dispose();
+        });
+        dlg.setVisible(true);
+        return dlg;
+    }
+
+    /**
+     * 화면 스레드에서 작업이 끝나기를 기다린다. 금방 끝나지 않으면 안내 창을 띄워, 기다리는 동안에도 화면이 멈추지 않는다.
+     * 제한 시간이 지나거나 '그만 기다리기'를 누르면 false.
+     */
+    public static boolean await(Future<?> f, Component parent, String msg, int seconds) {
+        try {
+            f.get(300, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (TimeoutException e) {
+            // 아래에서 창을 띄우고 기다린다
+        } catch (Exception e) {
+            return true;
+        }
+        JOptionPane pane = new JOptionPane(msg, JOptionPane.INFORMATION_MESSAGE, JOptionPane.DEFAULT_OPTION, null,
+                new Object[]{"그만 기다리기"});
+        JDialog dlg = pane.createDialog(parent, "DbDesk");
+        long until = System.currentTimeMillis() + seconds * 1000L;
+        Timer t = new Timer(100, e -> {
+            if (f.isDone() || System.currentTimeMillis() > until) dlg.dispose();
+        });
+        t.start();
+        dlg.setVisible(true); // 모달: 닫힐 때까지 여기서 기다린다
+        t.stop();
+        return f.isDone();
     }
 
     public static void copy(String text) {

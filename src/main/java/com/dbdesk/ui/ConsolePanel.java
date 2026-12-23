@@ -3,6 +3,7 @@ package com.dbdesk.ui;
 import com.dbdesk.core.AppPaths;
 import com.dbdesk.core.ColumnInfo;
 import com.dbdesk.core.CommentResolver;
+import com.dbdesk.core.Conns;
 import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.DbType;
 import com.dbdesk.core.DriverRegistry;
@@ -12,6 +13,7 @@ import com.dbdesk.core.ResultData;
 import com.dbdesk.core.Settings;
 import com.dbdesk.core.SqlSplitter;
 import com.dbdesk.core.SqlTables;
+import com.dbdesk.core.Stopper;
 import com.dbdesk.core.TableInfo;
 import org.fife.ui.autocomplete.AutoCompletion;
 import com.dbdesk.core.SqlFormatter;
@@ -70,10 +72,14 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -99,12 +105,17 @@ public class ConsolePanel extends JPanel {
     final SqlEditor editor = new SqlEditor(20, 80);
     private final JTabbedPane bottom = new JTabbedPane();
     private final JTextPane log = new JTextPane();
-    private final ExecutorService exec;
+    /** DB 작업 스레드. 강제 중단하면 막힌 스레드를 버리고 새로 만든다. */
+    private volatile ExecutorService exec;
 
     private volatile Connection conn;
-    private volatile Statement running;
+    /** 지금 도는 작업 (없으면 null). 화면 스레드에서만 바꾼다. */
+    private volatile Run run;
     private volatile boolean busy;
-    private volatile boolean cancelRequested;
+    private volatile long lastUse;
+    /** 행이 남아 커서를 열어 둔 결과들. */
+    private final Set<ResultData> openCursors = ConcurrentHashMap.newKeySet();
+    private final Timer runTimer = new Timer(500, e -> showRunState());
     private volatile String schema;
     private boolean autoCommit;
     private volatile boolean txPending;
@@ -371,7 +382,7 @@ public class ConsolePanel extends JPanel {
 
         runBtn.setToolTipText(tip("커서 위치 문장 또는 선택 영역 실행", Keymap.RUN));
         scriptBtn.setToolTipText(tip("스크립트 전체 또는 선택 영역을 차례로 실행", Keymap.RUN_SCRIPT));
-        cancelBtn.setToolTipText(tip("실행 중인 쿼리 취소", Keymap.CANCEL));
+        updateButtons();
         commitBtn.setToolTipText(tip("커밋", Keymap.COMMIT));
         rollbackBtn.setToolTipText(tip("롤백", Keymap.ROLLBACK));
         columnBtn.setToolTipText(tip("열(블록) 편집 모드: 끌어서 사각형 선택, 여러 줄에 한 번에 입력. Alt+드래그는 언제나 열 선택", Keymap.COL_MODE));
@@ -661,9 +672,13 @@ public class ConsolePanel extends JPanel {
         for (ResultPanel rp : new ArrayList<>(results)) {
             results.remove(rp);
             bottom.remove(rp);
-            exec.submit(rp.data::closeCursor);
+            exec.submit(() -> release(rp.data));
         }
-        exec.submit(this::closeConnection);
+        Connection oldConn = conn;
+        conn = null;
+        openCursors.clear();
+        exec.submit(() -> Conns.closeQuietly(oldConn));
+        setState("연결 안 됨");
         info = ci;
         meta = frame.meta(ci);
         schema = null;
@@ -742,6 +757,7 @@ public class ConsolePanel extends JPanel {
         }
         exec.submit(() -> {
             try {
+                releaseForMariaDb();
                 if (conn != null) info.type.applySchema(conn, s);
                 schema = s;
                 log("스키마 변경: " + s, null);
@@ -753,52 +769,84 @@ public class ConsolePanel extends JPanel {
         Ui.bg(() -> meta.tables(s), t -> { }, null);
     }
 
-    /** 자동완성: 캐시된 테이블 목록 (없으면 백그라운드로 읽기 시작). */
-    List<TableInfo> tablesFor(String s) {
-        if (s == null || s.isEmpty()) return Collections.emptyList();
-        List<TableInfo> l = meta.cachedTables(s);
-        if (l.isEmpty() && !info.needsPasswordPrompt()) Ui.bg(() -> meta.tables(s), t -> { }, null);
-        return l;
+    private long completionDeadline;
+    private int completionCaret;
+    /** 아직 못 읽은 정보가 있어, 다 읽으면 목록을 다시 띄워야 하는지. */
+    private volatile boolean completionWaiting;
+    private final Set<String> loading = ConcurrentHashMap.newKeySet();
+
+    /** 자동완성 한 번을 시작한다. 이번 목록을 만드는 동안 화면이 기다리는 시간은 모두 합해 0.25초까지. */
+    void beginCompletion() {
+        completionDeadline = System.currentTimeMillis() + 250;
+        completionCaret = editor.getCaretPosition();
+        completionWaiting = false;
     }
 
-    /** 자동완성: 테이블 목록. 캐시에 없으면 최대 2초 기다린다. */
-    List<TableInfo> tablesWait(String s) {
-        if (s == null || s.isEmpty() || info.needsPasswordPrompt()) return Collections.emptyList();
-        List<TableInfo> l = meta.cachedTables(s);
-        if (!l.isEmpty()) return l;
-        Future<List<TableInfo>> f = Ui.BG.submit(() -> meta.tables(s));
-        try {
-            return f.get(2000, TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            return Collections.emptyList();
+    /** 백그라운드로 읽는다. 제때 끝나면 그 값을, 아니면 none 을 주고 다 읽었을 때 목록을 다시 띄운다. */
+    private <T> T quick(String key, Ui.Task<T> task, T none) {
+        String k = info.id + "\u0000" + key;
+        if (!loading.add(k)) { // 이미 읽는 중
+            completionWaiting = true;
+            return none;
         }
+        Future<T> f = Ui.BG.submit(() -> {
+            T v;
+            try {
+                v = task.run();
+            } finally {
+                loading.remove(k);
+            }
+            if (completionWaiting) SwingUtilities.invokeLater(this::completionReady);
+            return v;
+        });
+        try {
+            return f.get(Math.max(1, completionDeadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            completionWaiting = true;
+            if (f.isDone()) SwingUtilities.invokeLater(this::completionReady);
+            return none;
+        } catch (Exception e) {
+            return none;
+        }
+    }
+
+    /** 늦게 읽힌 정보가 도착: 커서가 그대로면 자동완성 목록을 다시 띄운다. */
+    private void completionReady() {
+        if (!completionWaiting) return;
+        completionWaiting = false;
+        if (autoCompletion != null && editor.isFocusOwner() && editor.getCaretPosition() == completionCaret) autoCompletion.doCompletion();
+    }
+
+    /** 자동완성: 테이블 목록. */
+    List<TableInfo> tablesFor(String s) {
+        if (s == null || s.isEmpty()) return Collections.emptyList();
+        MetaService m = meta;
+        if (m.hasTables(s) || info.needsPasswordPrompt()) return m.cachedTables(s);
+        return quick("t:" + s, () -> m.tables(s), Collections.emptyList());
+    }
+
+    List<TableInfo> tablesWait(String s) {
+        return tablesFor(s);
     }
 
     /** 자동완성: 스키마 이름 목록 (처음 한 번만 DB 에서 읽고 이후는 캐시). */
     List<String> schemaNames() {
+        MetaService m = meta;
+        List<String> l = m.cachedSchemas();
+        if (l != null) return l;
         if (info.needsPasswordPrompt()) return Collections.emptyList();
-        Future<List<String>> f = Ui.BG.submit(meta::schemas);
-        try {
-            return f.get(2000, TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            return Collections.emptyList();
-        }
+        return quick("s", m::schemas, Collections.emptyList());
     }
 
-    /** 자동완성: 컬럼 목록. 캐시에 없으면 최대 1.5초 기다린다. */
+    /** 자동완성: 컬럼 목록. */
     List<ColumnInfo> columnsFor(String s, String table) {
         if (s == null || table == null || info.needsPasswordPrompt()) return Collections.emptyList();
-        List<ColumnInfo> c = meta.cachedColumns(s, table);
+        MetaService m = meta;
+        List<ColumnInfo> c = m.cachedColumns(s, table);
         if (c != null) return c;
-        Future<List<ColumnInfo>> f = Ui.BG.submit(() -> meta.columns(s, table));
-        try {
-            return f.get(1500, TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            return Collections.emptyList();
-        }
+        return quick("c:" + s + "." + table, () -> m.columns(s, table), Collections.emptyList());
     }
 
-    /** 커서 위치 문장의 텍스트 (자동완성 문맥). */
     /** F2: 커서 위치의 테이블/컬럼 정보 창. */
     void showObjectInfo() {
         List<String> parts = ObjectInfoPopup.identAt(editor.getText(), editor.getCaretPosition());
@@ -823,6 +871,7 @@ public class ConsolePanel extends JPanel {
         }, err -> frame.status("정보 조회 실패: " + Ui.message(err)));
     }
 
+    /** 커서 위치 문장의 텍스트 (자동완성 문맥). */
     String currentStatementText() {
         String text = editor.getText();
         List<SqlSplitter.Stmt> l = SqlSplitter.split(text, info.type, Settings.blankLineDelimiter);
@@ -906,56 +955,222 @@ public class ConsolePanel extends JPanel {
         if (!Ui.ensurePassword(this, info)) return;
         if (firstPassword) loadSchemas();
         closeResults();
-        setBusy(true);
-        cancelRequested = false;
+        boolean readOnly = true;
+        for (SqlSplitter.Stmt s : stmts) readOnly &= DbType.isReadOnlySql(s.sql);
+        Run r = begin(readOnly);
         if (stmts.get(0).start >= 0) flash(stmts.get(0));
-        exec.submit(() -> doExecute(stmts, title));
+        exec.submit(() -> doExecute(r, stmts, title));
     }
 
-    private void doExecute(List<SqlSplitter.Stmt> stmts, String title) {
-        long total0 = System.currentTimeMillis();
-        int done = 0;
-        boolean error = false;
+    // ------------------------------------------------------------------ 실행 상태와 취소
+
+    /** 실행 하나. 강제 중단하면 dead 가 되고, 그 뒤에 막혔던 스레드가 풀려도 화면과 연결을 건드리지 않는다. */
+    private static final class Run {
+        final long start = System.currentTimeMillis();
+        /** 조회만 하는 실행 (끊어도 데이터가 바뀌지 않음). */
+        final boolean readOnly;
+        volatile Statement st;
+        volatile boolean connecting;
+        volatile boolean fetching;
+        volatile boolean cancel;
+        volatile long cancelAt;
+        volatile boolean dead;
+        volatile String phase = "실행 중";
+
+        Run(boolean readOnly) {
+            this.readOnly = readOnly;
+        }
+    }
+
+    private Run begin(boolean readOnly) {
+        Run r = new Run(readOnly);
+        run = r;
+        setBusy(true);
+        runTimer.start();
+        return r;
+    }
+
+    /** 화면 스레드에서: 실행 마무리. 이미 강제 중단된 실행이면 false. */
+    private boolean end(Run r) {
+        if (run != r) return false;
+        run = null;
+        lastUse = System.currentTimeMillis();
+        runTimer.stop();
+        setBusy(false);
+        setState(conn != null ? "연결됨" : "연결 안 됨");
+        return true;
+    }
+
+    /** 실행 중 표시: 무엇을 하고 있는지와 지난 시간. */
+    private void showRunState() {
+        Run r = run;
+        if (r == null) return;
+        long sec = (System.currentTimeMillis() - r.start) / 1000;
+        if (sec < 1 && !r.cancel) return;
+        stateLabel.setForeground(Ui.warn());
+        stateLabel.setText((r.cancel ? "취소 중" : r.phase) + String.format(" %d:%02d  ", sec / 60, sec % 60));
+    }
+
+    private void log(Run r, String text, Color color) {
+        if (!r.dead) log(text, color);
+    }
+
+    /**
+     * 취소. 처음에는 서버에 취소를 보내고, 그래도 끝나지 않으면 연결을 끊는다.
+     * 조회만 하는 실행은 5초 뒤 알아서 끊고, 변경 SQL 이나 커밋 안 한 변경이 있으면 한 번 더 눌러야 끊는다.
+     */
+    void cancel() {
+        Run r = run;
+        if (r == null) return;
+        long now = System.currentTimeMillis();
+        if (r.cancel) {
+            if (now - r.cancelAt >= 1000) force(r); // 연달아 눌린 것은 무시
+            return;
+        }
+        r.cancel = true;
+        r.cancelAt = now;
+        updateButtons();
+        showRunState();
+        log("취소 요청 ...", Ui.warn());
+        if (r.connecting) {
+            force(r); // 접속 중에는 취소할 문장이 없다. 기다리지 않는다
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                if (r.fetching) Thread.sleep(500); // 행을 읽는 중이면 다음 행에서 스스로 멈춘다
+                for (int i = 0; i < 4 && run == r; i++) {
+                    Statement s = r.st;
+                    if (s != null) {
+                        try {
+                            s.cancel();
+                        } catch (SQLException | RuntimeException e) {
+                            if (i == 0 && run == r) log(r, "취소 요청 실패: " + Ui.message(e), Ui.danger());
+                        }
+                    }
+                    Thread.sleep(1000);
+                }
+            } catch (InterruptedException ignored) {
+                // 끝
+            }
+        }, "cancel");
+        t.setDaemon(true);
+        t.start();
+        Timer late = new Timer(5000, e -> {
+            if (run != r) return;
+            if (r.readOnly && !txPending) force(r);
+            else log("서버가 취소에 응답하지 않습니다. '강제 중단'을 누르면 연결을 끊습니다."
+                    + (txPending ? " (커밋하지 않은 변경은 롤백됩니다)" : ""), Ui.danger());
+        });
+        late.setRepeats(false);
+        late.start();
+    }
+
+    /** 강제 중단: 연결을 끊고, 막힌 작업 스레드는 버린다. 콘솔은 바로 다시 쓸 수 있다. */
+    private void force(Run r) {
+        if (run != r) return;
+        Connection c;
+        synchronized (r) { // ensureConnection 이 막 접속을 마치는 순간과 겹치지 않게
+            r.dead = true;
+            c = conn;
+            conn = null;
+        }
+        boolean lost = txPending;
+        txPending = false;
+        for (ResultData d : openCursors) d.abandon();
+        openCursors.clear();
+        Conns.kill(r.st, c);
+        ExecutorService old = exec;
+        exec = Executors.newSingleThreadExecutor(Ui.threads("console-" + info.name));
+        old.shutdown();
+        end(r);
+        for (ResultPanel rp : results) rp.updateInfo();
+        log("강제로 중단하고 연결을 끊었습니다. 다시 실행하면 새로 접속합니다."
+                + (lost ? "\n           커밋하지 않은 변경은 롤백됩니다." : "")
+                + (r.readOnly ? "" : "\n           변경 SQL 은 서버에서 이미 처리됐을 수 있으니 결과를 확인하세요."), Ui.warn());
+        frame.status(info.name + ": 강제 중단됨");
+        frame.refreshTree(info);
+    }
+
+    private void release(ResultData d) {
+        d.closeCursor();
+        openCursors.remove(d);
+    }
+
+    /** MariaDB 는 커서가 열린 채 다른 문장을 실행하면 남은 행을 전부 메모리로 읽으므로, 먼저 닫는다. */
+    private void releaseForMariaDb() {
+        if (info.type != DbType.MARIADB) return;
+        for (ResultData d : openCursors) release(d);
+    }
+
+    private void doExecute(Run r, List<SqlSplitter.Stmt> stmts, String title) {
+        int[] done = new int[1];
+        boolean[] error = new boolean[1];
         List<ResultPanel> created = new ArrayList<>();
-        ResultData lastOpen = null;
         try {
-            ensureConnection();
+            runAll(r, stmts, title, created, done, error);
+        } catch (Throwable e) { // 메모리 부족 등. 여기서 놓치면 콘솔이 계속 '실행 중'으로 남는다
+            error[0] = true;
+            log(r, "오류: " + failure(e), Ui.danger());
+        } finally {
+            finish(r, created, error[0], done[0]);
+        }
+    }
+
+    private static String failure(Throwable e) {
+        return e instanceof OutOfMemoryError ? "메모리가 부족합니다. 조회 조건을 줄이거나 'CSV 저장 > 전체 다시 조회'를 쓰세요." : Ui.message(e);
+    }
+
+    private void runAll(Run r, List<SqlSplitter.Stmt> stmts, String title, List<ResultPanel> created, int[] done, boolean[] error) {
+        ResultData lastOpen = null;
+        Connection c;
+        try {
+            c = ensureConnection(r);
         } catch (SQLException e) {
-            log("접속 실패: " + Ui.message(e), Ui.danger());
-            finish(created, true, 0, total0);
+            log(r, "접속 실패: " + Ui.message(e), Ui.danger());
+            error[0] = true;
             return;
         }
         int resultNo = 0;
         for (SqlSplitter.Stmt s : stmts) {
-            if (cancelRequested) break;
-            if (stmts.size() > 1 && s.start >= 0) SwingUtilities.invokeLater(() -> flash(s));
-            log("> " + oneLine(s.sql), Ui.gray());
+            if (r.cancel || r.dead) break;
+            if (stmts.size() > 1 && stmts.size() <= 50 && s.start >= 0) SwingUtilities.invokeLater(() -> flash(s));
+            log(r, "> " + oneLine(s.sql), Ui.gray());
             long t0 = System.currentTimeMillis();
             Statement st = null;
             boolean keep = false;
             String status = "OK";
             try {
-                st = conn.createStatement();
-                running = st;
+                if (lastOpen != null) release(lastOpen); // 앞 결과의 남은 행이 다음 실행을 막지 않게
+                lastOpen = null;
+                releaseForMariaDb();
+                st = c.createStatement();
+                r.st = st;
                 st.setFetchSize(Math.min(Settings.pageSize, 1000));
-                boolean pgBuffered = info.type == DbType.POSTGRESQL && conn.getAutoCommit();
+                boolean pgBuffered = info.type == DbType.POSTGRESQL && c.getAutoCommit();
                 if (pgBuffered) st.setMaxRows(100_000);
                 // DB 가 모르는 # 주석은 떼고 보낸다 (MariaDB 말고)
                 String execSql = SqlComments.executable(s.sql, info.type);
                 String desc = SqlComments.title(s.sql, info.type);
                 int stmtResults = 0;
+                if (r.cancel || r.dead) {
+                    status = "취소";
+                    break;
+                }
                 boolean isRs = st.execute(execSql);
-                while (true) {
+                while (!r.dead) {
                     if (isRs) {
                         ResultData d = new ResultData(execSql, info.type);
                         d.read(st.getResultSet(), Settings.pageSize);
+                        if (r.dead) break;
                         d.elapsedMs = System.currentTimeMillis() - t0;
                         if (pgBuffered && d.rows.size() + (d.hasMore ? 1 : 0) >= 100_000) d.truncated = true;
-                        if (lastOpen != null) lastOpen.closeCursor();
+                        if (lastOpen != null) release(lastOpen);
                         if (d.cursorOpen()) {
                             d.keep(st);
                             keep = true;
                             lastOpen = d;
+                            openCursors.add(d);
                         }
                         resultNo++;
                         stmtResults++;
@@ -963,10 +1178,9 @@ public class ConsolePanel extends JPanel {
                                 : desc != null ? (stmtResults > 1 ? desc + " (" + stmtResults + ")" : desc)
                                 : resultTitle(s.sql, resultNo);
                         status = d.rows.size() + (d.hasMore ? "+" : "") + "행";
-                        log(String.format("  %,d행%s · %d ms", d.rows.size(), d.hasMore ? " (더 있음)" : "", d.elapsedMs), Ui.okColor());
+                        log(r, String.format("  %,d행%s · %d ms", d.rows.size(), d.hasMore ? " (더 있음)" : "", d.elapsedMs), Ui.okColor());
                         SwingUtilities.invokeLater(() -> {
-                            ResultPanel rp = addResult(d, t);
-                            created.add(rp);
+                            if (!r.dead) created.add(addResult(d, t));
                         });
                         resolveComments(d);
                         if (keep) break; // 커서를 열어 둔 결과가 있으면 다음 결과로 넘어가지 않는다
@@ -975,49 +1189,56 @@ public class ConsolePanel extends JPanel {
                         if (uc == -1) break;
                         long ms = System.currentTimeMillis() - t0;
                         status = uc + "행 처리";
-                        log(String.format("  %,d행 처리됨 · %d ms", uc, ms), Ui.okColor());
+                        log(r, String.format("  %,d행 처리됨 · %d ms", uc, ms), Ui.okColor());
                     }
                     isRs = st.getMoreResults();
                 }
-                String w = SqlTables.firstWord(s.sql);
-                if (w.equals("COMMIT") || w.equals("ROLLBACK")) txPending = false;
-                else if (!autoCommit && !DbType.isReadOnlySql(s.sql)) txPending = true;
-                done++;
+                if (!r.dead) {
+                    String w = SqlTables.firstWord(s.sql);
+                    if (w.equals("COMMIT") || w.equals("ROLLBACK")) txPending = false;
+                    else if (!autoCommit && !DbType.isReadOnlySql(s.sql)) txPending = true;
+                }
+                done[0]++;
             } catch (SQLException e) {
-                error = true;
-                status = "오류";
-                log("  오류: " + Ui.message(e), Ui.danger());
-                if (s.start >= 0) SwingUtilities.invokeLater(() -> {
-                    editor.select(s.start, s.end);
-                });
-                if (MetaService.isConnError(e)) {
-                    log("  연결이 끊어졌습니다. 다시 실행하면 새로 접속합니다." + (txPending ? " (진행 중이던 트랜잭션은 취소됨)" : ""), Ui.danger());
-                    closeConnection();
+                error[0] = true;
+                boolean lost = MetaService.isConnError(e);
+                if (r.cancel && !lost) {
+                    status = "취소";
+                } else {
+                    status = "오류";
+                    log(r, "  오류: " + Ui.message(e), Ui.danger());
+                    if (s.start >= 0) SwingUtilities.invokeLater(() -> {
+                        if (!r.dead) editor.select(s.start, s.end);
+                    });
+                }
+                if (lost && !r.dead) {
+                    log(r, "  연결이 끊어졌습니다. 다시 실행하면 새로 접속합니다." + (txPending ? " (진행 중이던 트랜잭션은 취소됨)" : ""), Ui.danger());
+                    dropConnection(c);
                 }
             } finally {
-                running = null;
+                r.st = null;
                 if (!keep && st != null) {
                     try {
                         st.close();
-                    } catch (SQLException ignored) {
+                    } catch (SQLException | RuntimeException ignored) {
                         // 무시
                     }
                 }
-                History.add(info.name, System.currentTimeMillis() - t0, status, s.sql);
+                History.add(info.name, System.currentTimeMillis() - t0, r.dead ? "강제 중단" : status, s.sql);
             }
-            if (error) break;
+            if (error[0]) break;
         }
-        if (cancelRequested) log("취소되었습니다.", Ui.warn());
-        finish(created, error, done, total0);
+        if (r.cancel) log(r, "취소되었습니다.", Ui.warn());
     }
 
-    private void finish(List<ResultPanel> created, boolean error, int done, long t0) {
-        long ms = System.currentTimeMillis() - t0;
+    private void finish(Run r, List<ResultPanel> created, boolean error, int done) {
+        long ms = System.currentTimeMillis() - r.start;
         SwingUtilities.invokeLater(() -> {
-            setBusy(false);
+            if (!end(r)) return;
+            for (ResultPanel rp : created) rp.updateInfo();
             if (error || created.isEmpty()) bottom.setSelectedIndex(0);
             else bottom.setSelectedComponent(created.get(0));
-            frame.status(info.name + ": 문장 " + done + "개 실행 · " + ms + " ms" + (error ? " · 오류" : ""));
+            frame.status(info.name + ": 문장 " + done + "개 실행 · " + ms + " ms" + (r.cancel ? " · 취소" : error ? " · 오류" : ""));
             frame.refreshTree(info); // 접속 표시 갱신
         });
     }
@@ -1043,68 +1264,78 @@ public class ConsolePanel extends JPanel {
         }, null);
     }
 
-    private void ensureConnection() throws SQLException {
-        if (conn != null) {
+    /** 이 실행에서 쓸 커넥션. 오래 쉬었으면 살아 있는지 먼저 본다 (방화벽이 끊은 연결로 실행하면 한참 멈춘다). */
+    private Connection ensureConnection(Run r) throws SQLException {
+        Connection old = conn;
+        if (old != null) {
+            boolean ok;
             try {
-                if (!conn.isClosed()) return;
-            } catch (SQLException ignored) {
-                // 다시 접속
+                ok = !old.isClosed();
+                if (ok && System.currentTimeMillis() - lastUse > 30_000) {
+                    releaseForMariaDb();
+                    r.phase = "연결 확인 중";
+                    ok = old.isValid(5);
+                    r.phase = "실행 중";
+                }
+            } catch (SQLException e) {
+                ok = false;
             }
-            conn = null;
+            if (r.dead) throw new SQLException("중단됨");
+            if (ok) return old;
+            boolean lost = txPending;
+            dropConnection(old);
+            if (lost) {
+                throw new SQLException("쉬는 동안 연결이 끊어져 커밋하지 않은 변경이 롤백됐습니다. 확인한 뒤 다시 실행하세요.");
+            }
+            log(r, "쉬는 동안 연결이 끊어져 새로 접속합니다.", Ui.warn());
         }
-        log("접속 중 ...", Ui.gray());
-        setState("접속 중 ...");
+        log(r, "접속 중 ...", Ui.gray());
+        r.phase = "접속 중";
+        r.connecting = true;
         Connection c = DriverRegistry.connect(info);
+        String s;
+        String product;
         try {
             c.setAutoCommit(autoCommit);
             String target = schema != null ? schema : info.defaultSchema;
             if (target != null && !target.isBlank()) info.type.applySchema(c, target);
             try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(info.type.currentSchemaSql())) {
-                schema = rs.next() ? rs.getString(1) : target;
+                s = rs.next() ? rs.getString(1) : target;
             }
+            product = c.getMetaData().getDatabaseProductName() + " " + c.getMetaData().getDatabaseProductVersion();
         } catch (SQLException e) {
-            c.close();
-            setState("연결 안 됨");
+            Conns.kill(null, c);
             throw e;
+        } finally {
+            r.connecting = false;
         }
-        conn = c;
-        String s = schema;
-        log("접속됨 (" + c.getMetaData().getDatabaseProductName() + " " + c.getMetaData().getDatabaseProductVersion()
-                + (s == null ? "" : ", 스키마 " + s) + ")", null);
-        setState("연결됨");
+        synchronized (r) {
+            if (r.dead) { // 기다리는 동안 강제 중단됨
+                Conns.kill(null, c);
+                throw new SQLException("중단됨");
+            }
+            schema = s;
+            conn = c;
+        }
+        r.phase = "실행 중";
+        log(r, "접속됨 (" + product + (s == null ? "" : ", 스키마 " + s) + ")", null);
         SwingUtilities.invokeLater(() -> selectSchemaInBox(s));
+        return c;
     }
 
-    private void closeConnection() {
-        Connection c = conn;
-        conn = null;
-        txPending = false;
-        if (c != null) {
-            try {
-                c.close();
-            } catch (SQLException ignored) {
-                // 무시
-            }
+    /** 끊어진 커넥션을 버린다. */
+    private void dropConnection(Connection c) {
+        if (conn == c) {
+            conn = null;
+            txPending = false;
+            for (ResultData d : openCursors) d.abandon();
+            openCursors.clear();
         }
-        setState("연결 안 됨");
+        Conns.kill(null, c);
     }
 
     boolean isConnected() {
         return conn != null;
-    }
-
-    void cancel() {
-        cancelRequested = true;
-        Statement s = running;
-        if (s == null) return;
-        log("취소 요청 ...", Ui.warn());
-        new Thread(() -> {
-            try {
-                s.cancel();
-            } catch (SQLException e) {
-                log("취소 실패: " + Ui.message(e), Ui.danger());
-            }
-        }, "cancel").start();
     }
 
     // ------------------------------------------------------------------ 결과 탭
@@ -1122,7 +1353,7 @@ public class ConsolePanel extends JPanel {
             if (rp.pinned) continue;
             results.remove(rp);
             bottom.remove(rp);
-            exec.submit(rp.data::closeCursor);
+            exec.submit(() -> release(rp.data));
         }
     }
 
@@ -1143,7 +1374,7 @@ public class ConsolePanel extends JPanel {
         close.addActionListener(a -> {
             results.remove(rp);
             bottom.remove(rp);
-            exec.submit(rp.data::closeCursor);
+            exec.submit(() -> release(rp.data));
         });
         JMenuItem sql = new JMenuItem("SQL 보기");
         sql.addActionListener(a -> TextViewDialog.show(this, rp.title, rp.data.sql, true, this::insertText));
@@ -1159,22 +1390,32 @@ public class ConsolePanel extends JPanel {
             frame.status("커서가 닫혔습니다. 다시 실행하세요.");
             return;
         }
-        setBusy(true);
+        Run r = begin(true);
+        r.fetching = true;
+        r.phase = "가져오는 중";
+        r.st = rp.data.statement();
         exec.submit(() -> {
+            String msg = null;
             try {
                 long t0 = System.currentTimeMillis();
-                int k = rp.data.fetch(n);
-                long ms = System.currentTimeMillis() - t0;
-                SwingUtilities.invokeLater(() -> {
-                    rp.rowsAdded(k);
-                    frame.status(String.format("%,d행 더 가져옴 · %d ms", k, ms));
-                });
-            } catch (SQLException e) {
-                log("가져오기 오류: " + Ui.message(e), Ui.danger());
-                rp.data.closeCursor();
-                SwingUtilities.invokeLater(rp::updateInfo);
+                int k = rp.data.fetch(n, () -> r.cancel || r.dead, total -> r.phase = String.format("가져오는 중 %,d행", total));
+                if (!rp.data.cursorOpen()) openCursors.remove(rp.data);
+                msg = String.format("%,d행 더 가져옴 · %d ms", k, System.currentTimeMillis() - t0);
+                if (rp.data.stopped) msg += " · 취소됨 (이어서 더 가져올 수 있습니다)";
+                if (rp.data.lowMemory) {
+                    msg += " · 메모리가 부족해 멈춤";
+                    log(r, String.format("메모리가 부족해 %,d행에서 멈췄습니다. 전체가 필요하면 'CSV 저장 > 전체 다시 조회해서 저장'을 쓰세요.",
+                            rp.data.rows.size()), Ui.warn());
+                }
+            } catch (Throwable e) {
+                log(r, r.cancel ? "가져오기를 취소했습니다." : "가져오기 오류: " + failure(e), r.cancel ? Ui.warn() : Ui.danger());
+                if (!r.dead) release(rp.data);
             } finally {
-                SwingUtilities.invokeLater(() -> setBusy(false));
+                String m = msg;
+                SwingUtilities.invokeLater(() -> {
+                    rp.rowsAdded();
+                    if (end(r) && m != null) frame.status(m);
+                });
             }
         });
     }
@@ -1183,42 +1424,25 @@ public class ConsolePanel extends JPanel {
     void exportAll(ResultPanel rp) {
         File f = rp.chooseCsv();
         if (f == null) return;
-        AtomicBoolean stop = new AtomicBoolean();
-        Statement[] holder = new Statement[1];
+        Stopper stop = new Stopper();
         JLabel msg = new JLabel("준비 중 ...");
-        JOptionPane pane = new JOptionPane(msg, JOptionPane.INFORMATION_MESSAGE, JOptionPane.DEFAULT_OPTION, null,
-                new Object[]{"중지"});
-        javax.swing.JDialog dlg = pane.createDialog(this, "CSV 저장 - " + f.getName());
-        dlg.setModal(false);
-        pane.addPropertyChangeListener(JOptionPane.VALUE_PROPERTY, e -> {
-            if (pane.getValue() != null && pane.getValue() != JOptionPane.UNINITIALIZED_VALUE) {
-                stop.set(true);
-                Statement s = holder[0];
-                if (s != null) new Thread(() -> {
-                    try {
-                        s.cancel();
-                    } catch (SQLException ignored) {
-                        // 무시
-                    }
-                }).start();
-            }
-        });
-        dlg.setVisible(true);
+        javax.swing.JDialog dlg = Ui.stopDialog(this, "CSV 저장 - " + f.getName(), msg, stop::stop);
         String sc = schema;
         Ui.bg(() -> {
             long count = 0;
             try (Connection c = DriverRegistry.connect(info); Writer w = ResultPanel.csvWriter(f)) {
+                stop.attach(c);
                 if (sc != null) info.type.applySchema(c, sc);
                 if (info.type == DbType.POSTGRESQL) c.setAutoCommit(false); // PG 는 트랜잭션 안에서만 스트리밍
                 try (Statement st = c.createStatement()) {
-                    holder[0] = st;
+                    stop.attach(st);
                     st.setFetchSize(2000);
                     try (ResultSet rs = st.executeQuery(rp.data.sql)) {
                         ResultData d = new ResultData(rp.data.sql, info.type);
                         d.readColumns(rs);
                         ResultPanel.writeCsvHeader(w, d);
                         int cn = d.cols.size();
-                        while (!stop.get() && rs.next()) {
+                        while (!stop.stopped() && rs.next()) {
                             Object[] row = new Object[cn];
                             for (int i = 0; i < cn; i++) row[i] = com.dbdesk.core.Values.read(rs, i + 1, d.cols.get(i).sqlType, info.type);
                             ResultPanel.writeCsvRow(w, row);
@@ -1229,35 +1453,39 @@ public class ConsolePanel extends JPanel {
                         }
                     }
                 } finally {
-                    if (info.type == DbType.POSTGRESQL) c.rollback();
+                    if (info.type == DbType.POSTGRESQL && !stop.stopped()) c.rollback();
                 }
             }
             return count;
         }, n -> {
             dlg.dispose();
-            frame.status(f.getName() + (stop.get() ? " 저장 중지됨 (" : " 저장 완료 (") + String.format("%,d행)", n));
-            if (!stop.get()) JOptionPane.showMessageDialog(this, String.format("%,d행을 저장했습니다.\n%s", n, f));
+            frame.status(f.getName() + (stop.stopped() ? " 저장 중지됨 (" : " 저장 완료 (") + String.format("%,d행)", n));
+            if (!stop.stopped()) JOptionPane.showMessageDialog(this, String.format("%,d행을 저장했습니다.\n%s", n, f));
         }, err -> {
             dlg.dispose();
-            if (!stop.get()) Ui.error(this, "CSV 저장 실패", err);
+            if (!stop.stopped()) Ui.error(this, "CSV 저장 실패", err);
+            else frame.status(f.getName() + " 저장 중지됨");
         });
     }
 
     // ------------------------------------------------------------------ 트랜잭션
 
     private void endTx(boolean commit) {
-        if (busy || conn == null) return;
-        setBusy(true);
+        Connection c = conn;
+        if (busy || c == null) return;
+        Run r = begin(false);
+        r.phase = commit ? "커밋 중" : "롤백 중";
         exec.submit(() -> {
             try {
-                if (commit) conn.commit(); else conn.rollback();
-                txPending = false;
-                log(commit ? "커밋 완료" : "롤백 완료", Ui.okColor());
+                releaseForMariaDb();
+                if (commit) c.commit(); else c.rollback();
+                if (!r.dead) txPending = false;
+                log(r, commit ? "커밋 완료" : "롤백 완료", Ui.okColor());
                 History.add(info.name, 0, "OK", commit ? "COMMIT" : "ROLLBACK");
-            } catch (SQLException e) {
-                log((commit ? "커밋" : "롤백") + " 실패: " + Ui.message(e), Ui.danger());
+            } catch (Throwable e) {
+                log(r, (commit ? "커밋" : "롤백") + " 실패: " + Ui.message(e), Ui.danger());
             } finally {
-                SwingUtilities.invokeLater(() -> setBusy(false));
+                SwingUtilities.invokeLater(() -> end(r));
             }
         });
     }
@@ -1284,11 +1512,13 @@ public class ConsolePanel extends JPanel {
         Boolean cf = commitFirst;
         exec.submit(() -> {
             try {
-                if (conn != null) {
+                Connection c = conn;
+                if (c != null) {
+                    releaseForMariaDb();
                     if (cf != null) {
-                        if (cf) conn.commit(); else conn.rollback();
+                        if (cf) c.commit(); else c.rollback();
                     }
-                    conn.setAutoCommit(want);
+                    c.setAutoCommit(want);
                 }
                 txPending = false;
                 log(want ? "자동 커밋 켬" : "자동 커밋 끔 (커밋/롤백 버튼으로 마무리)", null);
@@ -1302,9 +1532,14 @@ public class ConsolePanel extends JPanel {
 
     /** 닫아도 되는지 확인하고, 진행 중인 트랜잭션을 마무리한다. */
     boolean canClose() {
-        if (busy && !Ui.confirm(this, "콘솔 닫기", info.name + " 콘솔에서 쿼리를 실행 중입니다. 취소하고 닫을까요?")) return false;
-        if (busy) cancel();
-        if (txPending && conn != null) {
+        if (busy) {
+            if (!Ui.confirm(this, "콘솔 닫기", info.name + " 콘솔에서 쿼리를 실행 중입니다. 중단하고 닫을까요?"
+                    + (txPending ? "\n커밋하지 않은 변경은 롤백됩니다." : ""))) return false;
+            Run r = run; // 확인하는 사이 끝났을 수 있다
+            if (r != null) force(r);
+        }
+        Connection c = conn;
+        if (txPending && c != null) {
             int r = JOptionPane.showOptionDialog(this, info.name + " 콘솔에 커밋하지 않은 변경이 있습니다.",
                     "트랜잭션", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null,
                     new Object[]{"커밋", "롤백", "취소"}, "취소");
@@ -1312,15 +1547,14 @@ public class ConsolePanel extends JPanel {
             boolean commit = r == 0;
             Future<?> f = exec.submit(() -> {
                 try {
-                    if (commit) conn.commit(); else conn.rollback();
+                    releaseForMariaDb();
+                    if (commit) c.commit(); else c.rollback();
                     txPending = false;
                 } catch (SQLException e) {
                     log("실패: " + Ui.message(e), Ui.danger());
                 }
             });
-            try {
-                f.get(15, TimeUnit.SECONDS);
-            } catch (Exception e) {
+            if (!Ui.await(f, this, commit ? "커밋 중 ..." : "롤백 중 ...", 30)) {
                 return Ui.confirm(this, "트랜잭션", "커밋/롤백이 끝나지 않았습니다. 그래도 닫을까요?");
             }
         }
@@ -1332,9 +1566,12 @@ public class ConsolePanel extends JPanel {
         Keymap.removeListener(keymapListener);
         autosave.stop();
         saveFile();
+        runTimer.stop();
+        Connection c = conn;
+        conn = null;
         exec.submit(() -> {
-            for (ResultPanel rp : results) rp.data.closeCursor();
-            closeConnection();
+            for (ResultData d : openCursors) release(d);
+            Conns.closeQuietly(c);
         });
         exec.shutdown();
     }
@@ -1350,6 +1587,11 @@ public class ConsolePanel extends JPanel {
         runBtn.setEnabled(!busy);
         scriptBtn.setEnabled(!busy);
         cancelBtn.setEnabled(busy);
+        Run r = run;
+        boolean again = r != null && r.cancel;
+        cancelBtn.setText(again ? "강제 중단" : "취소");
+        cancelBtn.setToolTipText(again ? "서버가 응답하지 않으면 연결을 끊고 바로 중단합니다"
+                : tip("실행 중인 쿼리 취소. 한 번 더 누르면 연결을 끊고 강제 중단", Keymap.CANCEL));
         commitBtn.setEnabled(!busy && !autoCommit);
         rollbackBtn.setEnabled(!busy && !autoCommit);
         commitBtn.setVisible(!autoCommit);
@@ -1375,20 +1617,34 @@ public class ConsolePanel extends JPanel {
 
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss");
 
+    private final ConcurrentLinkedQueue<Object[]> logQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean logScheduled = new AtomicBoolean();
+
     void log(String text, Color color) {
-        String line = "[" + timeFmt.format(new Date()) + "] " + text + "\n";
-        SwingUtilities.invokeLater(() -> {
-            StyledDocument doc = log.getStyledDocument();
-            SimpleAttributeSet a = new SimpleAttributeSet();
-            if (color != null) StyleConstants.setForeground(a, color);
-            try {
-                if (doc.getLength() > 400_000) doc.remove(0, 100_000);
-                doc.insertString(doc.getLength(), line, a);
-                log.setCaretPosition(doc.getLength());
-            } catch (BadLocationException ignored) {
-                // 무시
+        String time;
+        synchronized (timeFmt) {
+            time = timeFmt.format(new Date());
+        }
+        logQueue.add(new Object[]{"[" + time + "] " + text + "\n", color});
+        // 문장이 많은 스크립트에서 줄마다 화면을 다시 그리지 않게 모아서 쓴다
+        if (logScheduled.compareAndSet(false, true)) SwingUtilities.invokeLater(this::flushLog);
+    }
+
+    private void flushLog() {
+        logScheduled.set(false);
+        StyledDocument doc = log.getStyledDocument();
+        try {
+            if (doc.getLength() > 400_000) doc.remove(0, 100_000);
+            Object[] l;
+            while ((l = logQueue.poll()) != null) {
+                SimpleAttributeSet a = new SimpleAttributeSet();
+                if (l[1] != null) StyleConstants.setForeground(a, (Color) l[1]);
+                doc.insertString(doc.getLength(), (String) l[0], a);
             }
-        });
+            log.setCaretPosition(doc.getLength());
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
     }
 
     /** 실행하는 문장을 잠깐 강조한다. */

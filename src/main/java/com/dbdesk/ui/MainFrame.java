@@ -581,9 +581,26 @@ public class MainFrame extends JFrame {
 
     void countRows(ConnectionInfo ci, TableInfo t) {
         if (!Ui.ensurePassword(this, ci)) return;
+        com.dbdesk.core.Stopper stop = new com.dbdesk.core.Stopper();
+        javax.swing.JDialog[] dlg = new javax.swing.JDialog[1];
+        // 금방 끝나면 창을 띄우지 않는다
+        javax.swing.Timer late = new javax.swing.Timer(1500, e -> dlg[0] = Ui.stopDialog(this, "행 수 세기",
+                new JLabel(t.name + " 행 수를 세는 중 ..."), stop::stop));
+        late.setRepeats(false);
+        late.start();
+        Runnable end = () -> {
+            late.stop();
+            if (dlg[0] != null) dlg[0].dispose();
+        };
         status(t.name + " 행 수 세는 중 ...");
-        Ui.bg(() -> meta(ci).count(t), n -> status(String.format("%s: %,d행", t.name, n)),
-                err -> Ui.error(this, "행 수 조회 실패", err));
+        Ui.bg(() -> meta(ci).count(t, stop), n -> {
+            end.run();
+            status(String.format("%s: %,d행", t.name, n));
+        }, err -> {
+            end.run();
+            if (stop.stopped()) status(t.name + " 행 수 세기를 중지했습니다.");
+            else Ui.error(this, "행 수 조회 실패", err);
+        });
     }
 
     void status(String msg) {

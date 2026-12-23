@@ -56,14 +56,17 @@ public enum DbType {
         switch (this) {
             case MARIADB:
                 p.putIfAbsent("connectTimeout", "10000");
+                p.putIfAbsent("tcpKeepAlive", "true");
                 break;
             case ORACLE:
                 p.putIfAbsent("oracle.net.CONNECT_TIMEOUT", "10000");
                 p.putIfAbsent("v$session.program", "DbDesk");
+                p.putIfAbsent("oracle.net.keepAlive", "true");
                 break;
             case POSTGRESQL:
                 p.putIfAbsent("connectTimeout", "10");
                 p.putIfAbsent("ApplicationName", "DbDesk");
+                p.putIfAbsent("tcpKeepAlive", "true");
                 break;
             default:
                 break;

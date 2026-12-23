@@ -40,8 +40,12 @@ public class ResultData {
     public boolean truncated;
     public long elapsedMs;
 
-    private Statement st;
-    private ResultSet rs;
+    /** 사용자가 멈춰서 / 메모리가 부족해서 도중에 그만 읽었는지. */
+    public volatile boolean stopped;
+    public volatile boolean lowMemory;
+
+    private volatile Statement st;
+    private volatile ResultSet rs;
 
     public ResultData(String sql, DbType db) {
         this.sql = sql;
@@ -52,7 +56,7 @@ public class ResultData {
     public void read(ResultSet rs, int pageSize) throws SQLException {
         readColumns(rs);
         this.rs = rs;
-        fetch(pageSize);
+        fetch(pageSize, () -> false, null);
     }
 
     /** 컬럼 정보만 읽는다 (커서는 건드리지 않음). */
@@ -113,13 +117,29 @@ public class ResultData {
         }
     }
 
-    /** 최대 n 행을 더 읽는다. 읽은 행 수를 돌려준다. */
-    public int fetch(int n) throws SQLException {
+    /**
+     * 최대 n 행을 더 읽는다. 읽은 행 수를 돌려준다.
+     * stop 이 true 가 되거나 메모리가 부족하면 읽은 데까지만 두고 멈춘다 (커서는 열어 두므로 이어서 읽을 수 있다).
+     */
+    public int fetch(int n, java.util.function.BooleanSupplier stop, java.util.function.IntConsumer progress) throws SQLException {
+        ResultSet rs = this.rs;
         if (rs == null) return 0;
+        stopped = false;
+        lowMemory = false;
         int count = 0;
         int cn = cols.size();
         boolean more = false;
         while (count < n) {
+            if (stop.getAsBoolean()) {
+                stopped = true;
+                more = true;
+                break;
+            }
+            if (count > 0 && count % 200 == 0 && Memory.low()) {
+                lowMemory = true;
+                more = true;
+                break;
+            }
             if (!rs.next()) {
                 more = false;
                 break;
@@ -129,8 +149,9 @@ public class ResultData {
             rows.add(row);
             count++;
             more = true;
+            if (progress != null && count % 1000 == 0) progress.accept(rows.size());
         }
-        hasMore = more && count == n;
+        hasMore = more && (count == n || stopped || lowMemory);
         if (!hasMore) closeCursor();
         return count;
     }
@@ -140,11 +161,24 @@ public class ResultData {
         this.st = st;
     }
 
+    /** 열어 둔 커서의 Statement (취소용). */
+    public Statement statement() {
+        return st;
+    }
+
+    /** 연결을 강제로 끊었을 때: 닫으려고 기다리지 않고 커서를 버린다. */
+    public void abandon() {
+        rs = null;
+        st = null;
+    }
+
     public boolean cursorOpen() {
         return rs != null;
     }
 
     public void closeCursor() {
+        ResultSet rs = this.rs;
+        Statement st = this.st;
         if (rs == null && st == null) return;
         try {
             // MariaDB 는 스트리밍 결과를 닫을 때 남은 행을 모두 읽으므로, 먼저 쿼리를 취소한다
@@ -162,7 +196,7 @@ public class ResultData {
         } catch (SQLException ignored) {
             // 무시
         }
-        rs = null;
-        st = null;
+        this.rs = null;
+        this.st = null;
     }
 }
