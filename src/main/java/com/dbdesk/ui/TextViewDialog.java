@@ -1,7 +1,9 @@
 package com.dbdesk.ui;
 
+import com.dbdesk.core.JsonFormat;
 import org.fife.ui.rsyntaxtextarea.RSyntaxTextArea;
 import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
+import org.fife.ui.rsyntaxtextarea.Token;
 import org.fife.ui.rtextarea.RTextScrollPane;
 
 import javax.swing.BorderFactory;
@@ -16,7 +18,7 @@ import java.awt.FlowLayout;
 import java.awt.Window;
 import java.util.function.Consumer;
 
-/** 긴 값, DDL 보기 창. */
+/** 긴 값, DDL 보기 창. 값이 JSON 이면 들여쓰기해서 보여 준다. */
 public class TextViewDialog extends JDialog {
 
     public static void show(Component parent, String title, String text, boolean sql, Consumer<String> insert) {
@@ -26,24 +28,45 @@ public class TextViewDialog extends JDialog {
 
     private TextViewDialog(Window owner, String title, String text, boolean sql, Consumer<String> insert) {
         super(owner, title, ModalityType.MODELESS);
-        RSyntaxTextArea ta = new RSyntaxTextArea(text);
-        ta.setSyntaxEditingStyle(sql ? SyntaxConstants.SYNTAX_STYLE_SQL : SyntaxConstants.SYNTAX_STYLE_NONE);
+        String pretty = sql ? null : JsonFormat.format(text);
+        boolean json = pretty != null;
+        RSyntaxTextArea ta = new RSyntaxTextArea(json ? pretty : text);
+        ta.setSyntaxEditingStyle(sql ? SyntaxConstants.SYNTAX_STYLE_SQL
+                : json ? SyntaxConstants.SYNTAX_STYLE_JSON : SyntaxConstants.SYNTAX_STYLE_NONE);
         ta.setEditable(true);
-        ta.setCodeFoldingEnabled(false);
+        ta.setCodeFoldingEnabled(json); // JSON 은 { } [ ] 단위로 접을 수 있다
         ta.setCaretPosition(0);
         RTextScrollPane sp = new RTextScrollPane(ta);
-        sp.setLineNumbersEnabled(sql);
+        sp.setLineNumbersEnabled(sql || json);
+        sp.setFoldIndicatorEnabled(json);
+        if (json) sp.getGutter().setExpandedFoldRenderStrategy(org.fife.ui.rtextarea.ExpandedFoldRenderStrategy.ALWAYS); // 접기 화살표를 늘 보이게
         sp.setBorder(BorderFactory.createEmptyBorder());
         Themes.styleEditor(ta);
+        if (json) ta.getFoldManager().reparse(); // 기다리지 않고 바로 접을 수 있게
+        // 키가 숫자 값과 같은 색이 되지 않게
+        if (json) ta.getSyntaxScheme().getStyle(Token.VARIABLE).foreground = ta.getSyntaxScheme().getStyle(Token.FUNCTION).foreground;
 
-        JCheckBox wrap = new JCheckBox("줄 바꿈", !sql);
-        ta.setLineWrap(!sql);
+        JCheckBox wrap = new JCheckBox("줄 바꿈", !sql && !json);
+        ta.setLineWrap(wrap.isSelected());
         wrap.addActionListener(e -> ta.setLineWrap(wrap.isSelected()));
 
         JPanel south = new JPanel(new BorderLayout());
         south.setBorder(BorderFactory.createEmptyBorder(6, 10, 8, 10));
         JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
         left.add(wrap);
+        if (json) {
+            JCheckBox fmt = new JCheckBox("JSON 정렬", true);
+            fmt.setToolTipText("끄면 DB 에 저장된 원문 그대로 보여 줍니다");
+            fmt.addActionListener(e -> {
+                boolean on = fmt.isSelected();
+                ta.setText(on ? pretty : text);
+                ta.setCaretPosition(0);
+                ta.getFoldManager().reparse();
+                wrap.setSelected(!on); // 원문은 대개 한 줄이라 줄 바꿈을 켠다
+                ta.setLineWrap(!on);
+            });
+            left.add(fmt);
+        }
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         JButton copy = new JButton("복사");
         copy.addActionListener(e -> Ui.copy(ta.getText()));

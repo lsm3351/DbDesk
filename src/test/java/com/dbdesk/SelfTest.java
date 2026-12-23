@@ -33,6 +33,7 @@ public class SelfTest {
         objectInfo();
         sqlComments();
         columnEdit();
+        json();
         if (h2Available()) h2(); else System.out.println("  (H2 not found in lib-test: DB tests skipped)");
         System.out.println("  self test: " + passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);
@@ -52,6 +53,21 @@ public class SelfTest {
         List<String> out = new java.util.ArrayList<>();
         for (SqlSplitter.Stmt s : l) out.add(s.sql);
         return out;
+    }
+
+    static void json() {
+        check("json object", "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null\n  ],\n  \"c\": {}\n}",
+                com.dbdesk.core.JsonFormat.format(" {\"a\":1,\"b\":[true,null],\"c\":{ }} \n"));
+        check("json keeps text", "[\n  12345678901234567890.10,\n  \"{a:1, \\\"한글\\\"}\"\n]",
+                com.dbdesk.core.JsonFormat.format("[12345678901234567890.10,\"{a:1, \\\"한글\\\"}\"]"));
+        check("json again same", com.dbdesk.core.JsonFormat.format("{\"a\":[1,2]}"),
+                com.dbdesk.core.JsonFormat.format(com.dbdesk.core.JsonFormat.format("{\"a\":[1,2]}")));
+        for (String bad : new String[]{"", "123", "hello", "[메모] 확인 필요", "{a:1}", "{\"a\":1", "{\"a\":1,}", "[1,2] 끝", "{\"a\" 1}", "[01x]"}) {
+            check("not json: " + bad, null, com.dbdesk.core.JsonFormat.format(bad));
+        }
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 100_000; i++) deep.append('[');
+        check("json too deep", null, com.dbdesk.core.JsonFormat.format(deep.toString()));
     }
 
     static void columnEdit() {
