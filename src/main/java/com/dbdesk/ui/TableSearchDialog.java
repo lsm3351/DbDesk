@@ -6,7 +6,6 @@ import com.dbdesk.core.TableInfo;
 
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListCellRenderer;
-import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
 import javax.swing.JDialog;
@@ -37,8 +36,7 @@ public class TableSearchDialog extends JDialog {
     private final MetaService meta;
     private final JTextField field = new JTextField(36);
     private final JComboBox<String> schemaBox = new JComboBox<>();
-    private final DefaultListModel<TableInfo> model = new DefaultListModel<>();
-    private final JList<TableInfo> list = new JList<>(model);
+    private final JList<TableInfo> list = new JList<>();
     private final JLabel info = new JLabel(" ");
     private List<TableInfo> tables = Collections.emptyList();
     private boolean updating;
@@ -157,17 +155,16 @@ public class TableSearchDialog extends JDialog {
             if (q.isEmpty() || n.startsWith(q)) prefix.add(t);
             else if (n.contains(q) || t.comment.toLowerCase(Locale.ROOT).contains(q)) contains.add(t);
         }
-        model.clear();
         int max = 1000;
-        for (TableInfo t : prefix) if (model.size() < max) model.addElement(t);
-        for (TableInfo t : contains) if (model.size() < max) model.addElement(t);
-        if (model.size() > 0) list.setSelectedIndex(0);
+        List<TableInfo> shown = new ArrayList<>(prefix.subList(0, Math.min(max, prefix.size())));
+        shown.addAll(contains.subList(0, Math.min(max - shown.size(), contains.size())));
+        Ui.fillList(list, shown, t -> t.name + "   " + t.comment + "   · " + t.schema);
         int total = prefix.size() + contains.size();
         info.setText(total + "개" + (total > max ? " (앞 " + max + "개 표시)" : "") + " / 전체 " + tables.size());
     }
 
     private void move(int d) {
-        int n = model.size();
+        int n = list.getModel().getSize();
         if (n == 0) return;
         int i = Math.max(0, Math.min(n - 1, list.getSelectedIndex() + d));
         list.setSelectedIndex(i);

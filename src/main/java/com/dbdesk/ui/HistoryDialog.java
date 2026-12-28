@@ -7,7 +7,6 @@ import org.fife.ui.rtextarea.RTextScrollPane;
 
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListCellRenderer;
-import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JDialog;
@@ -25,6 +24,7 @@ import java.awt.FlowLayout;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -34,8 +34,7 @@ public class HistoryDialog extends JDialog {
     private final MainFrame frame;
     private final ConsolePanel console;
     private final List<History.Entry> all = History.newestFirst();
-    private final DefaultListModel<History.Entry> model = new DefaultListModel<>();
-    private final JList<History.Entry> list = new JList<>(model);
+    private final JList<History.Entry> list = new JList<>();
     private final JTextField filter = new JTextField(30);
     private final JCheckBox onlyThis = new JCheckBox("현재 접속만");
     private final RSyntaxTextArea preview = new RSyntaxTextArea(8, 60);
@@ -57,8 +56,7 @@ public class HistoryDialog extends JDialog {
                 super.getListCellRendererComponent(l, v, i, sel, foc);
                 History.Entry e = (History.Entry) v;
                 String g = Ui.hex(sel ? getForeground() : Ui.gray());
-                String sql = e.sql.replaceAll("\\s+", " ");
-                if (sql.length() > 150) sql = sql.substring(0, 150) + "…";
+                String sql = oneLine(e);
                 String st = e.status.equals("오류") ? "<span style='color:" + Ui.hex(Ui.danger()) + "'>오류</span>" : Ui.html(e.status);
                 setText("<html><span style='color:" + g + "'>" + fmt.format(new Date(e.time)) + " · " + Ui.html(e.conn)
                         + " · " + e.ms + "ms · </span>" + st + "<br>" + Ui.html(sql) + "</html>");
@@ -91,7 +89,7 @@ public class HistoryDialog extends JDialog {
         });
         Ui.key(filter, "DOWN", "down", () -> {
             list.requestFocusInWindow();
-            if (list.getSelectedIndex() < 0 && model.size() > 0) list.setSelectedIndex(0);
+            if (list.getSelectedIndex() < 0 && list.getModel().getSize() > 0) list.setSelectedIndex(0);
         });
         onlyThis.setSelected(console != null);
         onlyThis.setEnabled(console != null);
@@ -132,17 +130,21 @@ public class HistoryDialog extends JDialog {
     }
 
     private void refill() {
-        model.clear();
+        List<History.Entry> shown = new ArrayList<>();
         String q = filter.getText().trim().toLowerCase(Locale.ROOT);
         String conn = onlyThis.isSelected() && console != null ? console.info.name : null;
-        int n = 0;
         for (History.Entry e : all) {
             if (conn != null && !conn.equals(e.conn)) continue;
             if (!q.isEmpty() && !e.sql.toLowerCase(Locale.ROOT).contains(q) && !e.conn.toLowerCase(Locale.ROOT).contains(q)) continue;
-            model.addElement(e);
-            if (++n >= 2000) break;
+            shown.add(e);
+            if (shown.size() >= 2000) break;
         }
-        if (model.size() > 0) list.setSelectedIndex(0);
+        Ui.fillList(list, shown, HistoryDialog::oneLine);
+    }
+
+    private static String oneLine(History.Entry e) {
+        String sql = (e.sql.length() > 1000 ? e.sql.substring(0, 1000) : e.sql).replaceAll("\\s+", " ");
+        return sql.length() > 150 ? sql.substring(0, 150) + "…" : sql;
     }
 
     private void insert() {

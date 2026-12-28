@@ -34,6 +34,23 @@ public final class TestAccess {
         return (ed.isBlockActive() ? "열|" : "끝|") + ed.getText().replace('\n', '/');
     }
 
+    /** n 줄짜리 목록을 두 번 채우는 동안 줄을 그려 본 횟수. 줄 수에 비례해 늘면 큰 목록에서 화면이 멈춘다. */
+    public static int listFillCost(int n) {
+        int[] count = new int[1];
+        javax.swing.JList<Integer> list = new javax.swing.JList<>();
+        list.setCellRenderer((l, v, i, sel, foc) -> {
+            count[0]++;
+            return new javax.swing.JLabel("<html>" + v + "</html>");
+        });
+        List<Integer> items = new java.util.ArrayList<>();
+        for (int i = 0; i < n; i++) items.add(i);
+        for (int k = 0; k < 2; k++) {
+            Ui.fillList(list, items, String::valueOf);
+            list.getPreferredSize();
+        }
+        return count[0];
+    }
+
     public static int match(String name, String entered) {
         return SqlCompletionProvider.match(name, "", entered, entered.toLowerCase(Locale.ROOT), false);
     }

@@ -148,6 +148,7 @@ public class SelfTest {
         check("match contains", "1", com.dbdesk.ui.TestAccess.match("COM_MENU", "menu"));
         check("match prefix", "2", com.dbdesk.ui.TestAccess.match("MENU_AUTH", "menu"));
         check("match none", "0", com.dbdesk.ui.TestAccess.match("EMP", "menu"));
+        check("list fill cost", true, com.dbdesk.ui.TestAccess.listFillCost(500) <= 4);
         check("match exact", "0", com.dbdesk.ui.TestAccess.match("MENU", "menu"));
     }
 

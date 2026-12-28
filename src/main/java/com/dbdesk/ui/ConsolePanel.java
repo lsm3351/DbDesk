@@ -1688,6 +1688,9 @@ public class ConsolePanel extends JPanel {
         autosave.stop();
         saveFile();
         runTimer.stop();
+        // 해제하지 않으면 메인 창이 자동완성을 통해 이 콘솔과 조회 결과를 계속 붙들고 있다
+        if (autoCompletion != null) autoCompletion.uninstall();
+        autoCompletion = null;
         Connection c = conn;
         conn = null;
         exec.submit(() -> {

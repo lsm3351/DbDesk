@@ -5,11 +5,13 @@ import com.dbdesk.core.DriverRegistry;
 
 import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
+import javax.swing.DefaultListModel;
 import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.JDialog;
 import javax.swing.JLabel;
+import javax.swing.JList;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JPasswordField;
@@ -23,10 +25,12 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
+import java.awt.FontMetrics;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.ActionEvent;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -35,6 +39,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /** 화면 공통 도우미. */
 public final class Ui {
@@ -230,6 +235,29 @@ public final class Ui {
         dlg.setVisible(true); // 모달: 닫힐 때까지 여기서 기다린다
         t.stop();
         return f.isDone();
+    }
+
+    /**
+     * 목록의 내용을 한 번에 바꾸고 첫 줄을 고른다.
+     * 한 줄씩 넣으면 넣을 때마다 모든 줄의 크기를 다시 계산하고(HTML 이라 느림), 몇백 줄만 돼도 화면이 몇 초씩 멈춘다.
+     * 줄 높이는 첫 줄로, 폭은 plain 이 주는 글(태그 없는 내용)의 길이로 정해 줄마다 재지 않게 한다.
+     */
+    static <T> void fillList(JList<T> list, List<T> items, Function<T, String> plain) {
+        DefaultListModel<T> model = new DefaultListModel<>();
+        model.addAll(items);
+        if (!items.isEmpty()) {
+            Component c = list.getCellRenderer().getListCellRendererComponent(list, items.get(0), 0, false, false);
+            FontMetrics fm = list.getFontMetrics(list.getFont());
+            int w = 0;
+            for (T t : items) w = Math.max(w, fm.stringWidth(plain.apply(t)));
+            list.setFixedCellHeight(c.getPreferredSize().height);
+            list.setFixedCellWidth(w + w / 20 + 60); // 아이콘과 여백
+        }
+        list.setModel(model);
+        if (!items.isEmpty()) {
+            list.setSelectedIndex(0);
+            list.ensureIndexIsVisible(0);
+        }
     }
 
     public static void copy(String text) {
