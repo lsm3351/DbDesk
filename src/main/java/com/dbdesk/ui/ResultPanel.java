@@ -216,15 +216,21 @@ public class ResultPanel extends JPanel {
     private String headerTip(int mc) {
         ResultData.Col c = data.cols.get(mc);
         StringBuilder sb = new StringBuilder("<html><b>").append(Ui.html(c.label)).append("</b>");
+        String type = typeText(c);
+        sb.append("&nbsp;&nbsp;").append(Ui.html(type));
+        if (c.sourceTable != null) sb.append("<br>테이블: ").append(Ui.html(c.sourceTable)).append('.').append(Ui.html(c.name));
+        if (c.comment != null && !c.comment.isEmpty()) sb.append("<br>").append(Ui.html(c.comment));
+        return sb.append("</html>").toString();
+    }
+
+    /** VARCHAR2(20), NUMBER(10,2) 형태. */
+    private static String typeText(ResultData.Col c) {
         String type = c.typeName == null ? "" : c.typeName;
         if (c.precision > 0 && (type.toUpperCase(Locale.ROOT).contains("CHAR") || type.toUpperCase(Locale.ROOT).contains("NUM")
                 || type.toUpperCase(Locale.ROOT).contains("DEC"))) {
             type += "(" + c.precision + (c.scale > 0 ? "," + c.scale : "") + ")";
         }
-        sb.append("&nbsp;&nbsp;").append(Ui.html(type));
-        if (c.sourceTable != null) sb.append("<br>테이블: ").append(Ui.html(c.sourceTable)).append('.').append(Ui.html(c.name));
-        if (c.comment != null && !c.comment.isEmpty()) sb.append("<br>").append(Ui.html(c.comment));
-        return sb.append("</html>").toString();
+        return type;
     }
 
     private void autoSize() {
@@ -357,6 +363,23 @@ public class ResultPanel extends JPanel {
     // ------------------------------------------------------------------ 복사 / 보기 / 내보내기
 
     private void installMouse() {
+        table.getTableHeader().addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                popup(e);
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                popup(e);
+            }
+
+            private void popup(MouseEvent e) {
+                if (!e.isPopupTrigger()) return;
+                int vc = table.getTableHeader().columnAtPoint(e.getPoint());
+                if (vc >= 0) headerMenu(vc).show(table.getTableHeader(), e.getX(), e.getY());
+            }
+        });
         table.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
@@ -452,6 +475,45 @@ public class ResultPanel extends JPanel {
         }
         if (!header && rows.length == 1 && cols.length == 1) sb.setLength(sb.length() - 1);
         Ui.copy(sb.toString());
+    }
+
+    /** 헤더 오른쪽 클릭 메뉴. vc 는 누른 컬럼 (화면 순서). */
+    JPopupMenu headerMenu(int vc) {
+        List<String> names = headerNames(vc);
+        JPopupMenu m = new JPopupMenu();
+        m.add(item(names.size() == 1 ? "필드명 복사" : "선택한 필드명 복사 (" + names.size() + "개)", null, () -> {
+            Ui.copy(String.join(", ", names));
+            console.frame.status(names.size() == 1 ? "필드명을 복사했습니다: " + names.get(0) : "필드명 " + names.size() + "개를 복사했습니다.");
+        }));
+        m.add(item("전체 필드 정보 복사", "필드명, 코멘트, 타입, 테이블을 표로 복사 (엑셀에 바로 붙여넣기 가능)", () -> {
+            Ui.copy(fieldInfo());
+            console.frame.status("필드 " + table.getColumnCount() + "개의 정보를 복사했습니다.");
+        }));
+        return m;
+    }
+
+    /** 누른 헤더의 필드명. 여러 컬럼의 셀을 선택해 두고 그중 하나를 눌렀으면 선택한 컬럼 전부. */
+    List<String> headerNames(int vc) {
+        int[] cols = table.getSelectedRowCount() > 0 && table.isColumnSelected(vc) ? table.getSelectedColumns() : new int[]{vc};
+        List<String> names = new ArrayList<>();
+        for (int c : cols) names.add(data.cols.get(table.convertColumnIndexToModel(c)).label);
+        return names;
+    }
+
+    /** 모든 필드의 이름, 코멘트, 타입, 테이블 (탭으로 나눈 표, 화면에 보이는 순서). */
+    String fieldInfo() {
+        StringBuilder sb = new StringBuilder("필드명\t코멘트\t타입\t테이블\n");
+        for (int vc = 0; vc < table.getColumnCount(); vc++) {
+            ResultData.Col c = data.cols.get(table.convertColumnIndexToModel(vc));
+            String src = c.sourceTable != null ? c.sourceTable : c.table;
+            sb.append(cell(c.label)).append('\t').append(cell(c.comment)).append('\t').append(cell(typeText(c))).append('\t')
+                    .append(cell(src)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String cell(String s) {
+        return s == null ? "" : s.replaceAll("[\\t\\r\\n]+", " ").trim();
     }
 
     private void copyColumnNames() {

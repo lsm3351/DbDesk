@@ -29,7 +29,7 @@ public final class Themes {
 
     /** 에디터 색 팔레트. */
     private static final class Palette {
-        Color bg, fg, currentLine, selection, caret, gutterBg, gutterFg, bracket, occurrence;
+        Color bg, fg, currentLine, selection, caret, gutterBg, gutterFg, bracket, occurrence, found;
         Color keyword, function, dataType, string, number, comment, operator, ident;
         boolean boldKeywords;
     }
@@ -46,6 +46,7 @@ public final class Themes {
             p.gutterFg = new Color(0x4B5059);
             p.bracket = new Color(0x3B514D);
             p.occurrence = new Color(0x373B41);
+            p.found = new Color(0x6B5A1E); // 찾은 단어: 밝은 글자가 읽히는 어두운 노랑
             p.keyword = new Color(0xC678DD);
             p.function = new Color(0x61AFEF);
             p.dataType = new Color(0xE5C07B);
@@ -65,6 +66,7 @@ public final class Themes {
             p.gutterFg = new Color(0xAEB3C2);
             p.bracket = new Color(0xD7E6FF);
             p.occurrence = new Color(0xEDEBFC);
+            p.found = new Color(0xFFE27A);
             p.keyword = new Color(0x0033B3);
             p.function = new Color(0x00627A);
             p.dataType = new Color(0x871094);
@@ -148,6 +150,7 @@ public final class Themes {
         ta.setMatchedBracketBGColor(p.bracket);
         ta.setMatchedBracketBorderColor(p.bracket);
         ta.setMarkOccurrencesColor(p.occurrence);
+        ta.setMarkAllHighlightColor(p.found);
         ta.setPaintMatchedBracketPair(true);
 
         SyntaxScheme s = new SyntaxScheme(base);

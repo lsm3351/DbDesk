@@ -34,6 +34,7 @@ public class SelfTest {
         sqlComments();
         columnEdit();
         json();
+        consoles();
         if (h2Available()) h2(); else System.out.println("  (H2 not found in lib-test: DB tests skipped)");
         System.out.println("  self test: " + passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);
@@ -53,6 +54,33 @@ public class SelfTest {
         List<String> out = new java.util.ArrayList<>();
         for (SqlSplitter.Stmt s : l) out.add(s.sql);
         return out;
+    }
+
+    static void consoles() throws Exception {
+        String id = "test-" + System.nanoTime();
+        java.util.Set<Integer> none = Collections.emptySet();
+        java.nio.file.Files.createDirectories(com.dbdesk.core.Consoles.dir());
+        check("console first", 1, com.dbdesk.core.Consoles.freeNumber(id, none));
+        java.nio.file.Files.writeString(com.dbdesk.core.Consoles.file(id, 1), "\n\n  select   1\nfrom dual");
+        java.nio.file.Files.writeString(com.dbdesk.core.Consoles.file(id, 2), " \n ");
+        java.nio.file.Files.writeString(com.dbdesk.core.Consoles.file(id, 10), "-- 정산");
+        java.nio.file.Files.writeString(com.dbdesk.core.Consoles.file(id + "-3", 1), "다른 접속");
+        List<com.dbdesk.core.Consoles.Saved> l = com.dbdesk.core.Consoles.list(id);
+        check("console list", "1:select 1 from=2", l.get(0).number + ":" + l.get(0).preview + " from=" + l.size());
+        check("console order", 10, l.get(1).number);
+        check("console free skips saved", 2, com.dbdesk.core.Consoles.freeNumber(id, none));
+        check("console free skips open", 3, com.dbdesk.core.Consoles.freeNumber(id, Collections.singleton(2)));
+        com.dbdesk.core.Consoles.rename(id, 2, " 결제 확인 ");
+        check("console name", "결제 확인", com.dbdesk.core.Consoles.name(id, 2));
+        check("console named listed", 3, com.dbdesk.core.Consoles.list(id).size());
+        com.dbdesk.core.Consoles.rename(id, 10, "정산");
+        com.dbdesk.core.Consoles.move(id, 10, id + "x", 1);
+        check("console move", "정산/-- 정산/null", com.dbdesk.core.Consoles.name(id + "x", 1) + "/"
+                + com.dbdesk.core.Consoles.list(id + "x").get(0).preview + "/" + com.dbdesk.core.Consoles.name(id, 10));
+        java.nio.file.Path gone = com.dbdesk.core.Consoles.delete(id, 1);
+        check("console delete keeps file", true, java.nio.file.Files.readString(gone).contains("select   1"));
+        check("console delete", 1, com.dbdesk.core.Consoles.freeNumber(id, none));
+        check("console delete nothing", null, com.dbdesk.core.Consoles.delete(id, 77));
     }
 
     static void json() {

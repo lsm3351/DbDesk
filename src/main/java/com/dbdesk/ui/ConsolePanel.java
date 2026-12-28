@@ -1,9 +1,9 @@
 package com.dbdesk.ui;
 
-import com.dbdesk.core.AppPaths;
 import com.dbdesk.core.ColumnInfo;
 import com.dbdesk.core.CommentResolver;
 import com.dbdesk.core.Conns;
+import com.dbdesk.core.Consoles;
 import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.DbType;
 import com.dbdesk.core.DriverRegistry;
@@ -90,8 +90,9 @@ public class ConsolePanel extends JPanel {
     /** 지금 쓰는 접속 (파일 콘솔에서는 도구 모음에서 바꿀 수 있다). */
     volatile ConnectionInfo info;
     volatile MetaService meta;
-    final int number;
-    private final Path file;
+    /** 접속 안에서의 콘솔 번호. 접속을 바꾸면 새 접속의 빈 번호로 바뀐다. */
+    int number;
+    private Path file;
     /** 사용자가 연 SQL 파일이면 true (아니면 접속별 임시 콘솔). */
     final boolean fileConsole;
     private java.nio.charset.Charset charset = StandardCharsets.UTF_8;
@@ -100,6 +101,26 @@ public class ConsolePanel extends JPanel {
     private JLabel connDot;
     private final JComboBox<ConnectionInfo> connBox = new JComboBox<>();
     private boolean connBoxUpdating;
+    /** 이 접속의 콘솔 목록 (고르면 그 콘솔 탭으로 간다). */
+    private final JComboBox<MainFrame.ConsoleRef> consoleBox = new JComboBox<MainFrame.ConsoleRef>() {
+        private boolean layout;
+
+        @Override
+        public void doLayout() {
+            layout = true;
+            super.doLayout();
+            layout = false;
+        }
+
+        /** 펼친 목록의 폭은 이 값으로 정해진다. 첫 줄 미리보기가 잘리지 않게 콤보보다 넓게 한다. */
+        @Override
+        public java.awt.Dimension getSize() {
+            java.awt.Dimension d = super.getSize();
+            return layout ? d : new java.awt.Dimension(Math.max(460, d.width), d.height);
+        }
+    };
+    private boolean consoleBoxUpdating;
+    private JButton deleteBtn;
     private final JLabel prodLabel = new JLabel(" 운영 DB ");
 
     final SqlEditor editor = new SqlEditor(20, 80);
@@ -159,7 +180,7 @@ public class ConsolePanel extends JPanel {
         this.exec = Executors.newSingleThreadExecutor(Ui.threads("console-" + info.name));
         this.fileConsole = sqlFile != null;
         this.file = sqlFile != null ? sqlFile.toAbsolutePath().normalize()
-                : AppPaths.dataDir().resolve("consoles").resolve(info.id + "-" + number + ".sql");
+                : Consoles.file(info.id, number);
 
         // ---- 에디터
         editor.setSyntaxEditingStyle(SyntaxConstants.SYNTAX_STYLE_SQL);
@@ -194,7 +215,7 @@ public class ConsolePanel extends JPanel {
         autoCompletion = ac;
 
         // ---- 찾기 줄
-        findField.putClientProperty("JTextField.placeholderText", "찾기 (Enter 다음, Shift+Enter 이전)");
+        findField.putClientProperty("JTextField.placeholderText", "찾기 (↓·Enter 다음, ↑ 이전)");
         replaceField.putClientProperty("JTextField.placeholderText", "바꿀 말 (Enter 바꾸기)");
         findBar.add(new JLabel("찾기"));
         findBar.add(findField);
@@ -220,6 +241,11 @@ public class ConsolePanel extends JPanel {
         findField.addActionListener(e -> find(true));
         Ui.key(findField, "shift ENTER", "findPrev", () -> find(false));
         Ui.key(findField, "ESCAPE", "findClose", this::hideFind);
+        // 찾기 칸에 커서를 둔 채 위/아래로 이전/다음 단어로 간다
+        for (JTextField f : new JTextField[]{findField, replaceField}) {
+            Ui.key(f, "DOWN", "findNextArrow", () -> find(true));
+            Ui.key(f, "UP", "findPrevArrow", () -> find(false));
+        }
 
         JPanel editorPanel = new JPanel(new BorderLayout());
         editorPanel.add(editorScroll, BorderLayout.CENTER);
@@ -268,6 +294,14 @@ public class ConsolePanel extends JPanel {
         setupConnBox();
         tb.add(new JLabel(Icons.dot(Icons.dbColor(info.type))));
         tb.add(connBox);
+        setupConsoleBox();
+        tb.add(javax.swing.Box.createHorizontalStrut(4));
+        tb.add(consoleBox);
+        tb.add(Ui.button("", Icons.ADD, "이 접속의 새 콘솔 (Ctrl+T)", () -> frame.newConsole(this.info)));
+        deleteBtn = Ui.button("", Icons.TRASH, "이 콘솔 삭제", () -> frame.deleteConsole(this.info, this.number));
+        deleteBtn.setEnabled(!fileConsole);
+        if (fileConsole) deleteBtn.setToolTipText("SQL 파일은 왼쪽 Files 목록에서 관리합니다");
+        tb.add(deleteBtn);
         tb.addSeparator();
         tb.add(runBtn);
         tb.add(scriptBtn);
@@ -403,6 +437,14 @@ public class ConsolePanel extends JPanel {
     private void buildPopup() {
         JPopupMenu pm = editor.getPopupMenu();
         if (pm == null) return;
+        javax.swing.JMenu consoleMenu = new javax.swing.JMenu("콘솔");
+        pm.addPopupMenuListener(new javax.swing.event.PopupMenuListener() {
+            public void popupMenuWillBecomeVisible(javax.swing.event.PopupMenuEvent e) {
+                frame.fillConsoleMenu(consoleMenu, info, ConsolePanel.this);
+            }
+            public void popupMenuWillBecomeInvisible(javax.swing.event.PopupMenuEvent e) { }
+            public void popupMenuCanceled(javax.swing.event.PopupMenuEvent e) { }
+        });
         Object[][] items = {
                 {"실행", Keymap.RUN, (Runnable) this::runCurrent},
                 {"전체 실행", Keymap.RUN_SCRIPT, (Runnable) this::runScript},
@@ -416,7 +458,9 @@ public class ConsolePanel extends JPanel {
                 {"열 편집 모드", Keymap.COL_MODE, (Runnable) editor::toggleColumnMode},
                 {null, null, null},
         };
-        int pos = 0;
+        pm.insert(consoleMenu, 0);
+        pm.insert(new javax.swing.JPopupMenu.Separator(), 1);
+        int pos = 2;
         for (Object[] it : items) {
             if (it[0] == null) {
                 pm.insert(new javax.swing.JPopupMenu.Separator(), pos++);
@@ -566,7 +610,7 @@ public class ConsolePanel extends JPanel {
     }
 
     void saveFile() {
-        if (fileConsole && !dirty) return; // 사용자 파일은 바뀐 게 없으면 건드리지 않는다
+        if (!dirty) return; // 바뀐 게 없으면 파일을 건드리지 않는다 (빈 콘솔은 파일을 만들지 않음)
         try {
             Files.createDirectories(file.getParent());
             String text = editor.getText();
@@ -630,6 +674,81 @@ public class ConsolePanel extends JPanel {
         });
     }
 
+    private void setupConsoleBox() {
+        consoleBox.setFocusable(false);
+        consoleBox.setToolTipText("이 접속의 콘솔 목록 (고르면 그 콘솔로 이동)");
+        consoleBox.setRenderer(new javax.swing.DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(javax.swing.JList<?> l, Object v, int i, boolean sel, boolean focus) {
+                super.getListCellRendererComponent(l, v, i, sel, focus);
+                if (v instanceof MainFrame.ConsoleRef) {
+                    MainFrame.ConsoleRef r = (MainFrame.ConsoleRef) v;
+                    setIcon(r.open != null && r.open.fileConsole ? Icons.FILE_SQL : Icons.CONSOLE);
+                    // 펼친 목록에서는 어떤 콘솔인지 알 수 있게 첫 줄도 보여 준다
+                    if (i < 0) setText(r.label);
+                    else setText("<html><nobr><b>" + Ui.html(r.label) + "</b>&nbsp; <span style='color:"
+                            + Ui.hex(sel ? getForeground() : Ui.gray()) + "'>" + Ui.html(r.preview())
+                            + (r.open == null ? " (닫힘)" : "") + "</span></nobr></html>");
+                }
+                return this;
+            }
+        });
+        consoleBox.addActionListener(e -> {
+            Object sel = consoleBox.getSelectedItem();
+            if (consoleBoxUpdating || !(sel instanceof MainFrame.ConsoleRef)) return;
+            MainFrame.ConsoleRef r = (MainFrame.ConsoleRef) sel;
+            if (r.open != this) frame.openConsole(r.ci, r.number);
+        });
+    }
+
+    /** 콘솔 목록을 지금 상태로. 이 탭이 앞으로 나올 때와 콘솔을 열고, 닫고, 지울 때 부른다. */
+    void refreshConsoleBox() {
+        consoleBoxUpdating = true;
+        try {
+            consoleBox.removeAllItems();
+            MainFrame.ConsoleRef mine = null;
+            if (fileConsole) {
+                mine = new MainFrame.ConsoleRef(info, 0, file.getFileName().toString(), this, "");
+                consoleBox.addItem(mine);
+            }
+            for (MainFrame.ConsoleRef r : frame.consolesOf(info)) {
+                consoleBox.addItem(r);
+                if (r.open == this) mine = r;
+            }
+            consoleBox.setSelectedItem(mine);
+            consoleBox.setMaximumRowCount(20);
+            java.awt.Dimension d = connBox.getPreferredSize();
+            consoleBox.setPreferredSize(new java.awt.Dimension(170, d.height));
+            consoleBox.setMaximumSize(new java.awt.Dimension(170, d.height));
+        } finally {
+            consoleBoxUpdating = false;
+        }
+    }
+
+    /** 내용의 첫 줄. */
+    String preview() {
+        try {
+            return Consoles.preview(editor.getText(0, Math.min(4000, editor.getDocument().getLength())));
+        } catch (BadLocationException e) {
+            return "";
+        }
+    }
+
+    /** 접속을 바꾼 콘솔은 저장 파일도 새 접속의 콘솔로 옮긴다. 그대로 두면 원래 접속의 콘솔을 열 때 두 탭이 한 파일을 덮어쓴다. */
+    private void moveConsoleTo(ConnectionInfo from, ConnectionInfo to) {
+        if (fileConsole || from.id.equals(to.id)) return;
+        saveFile();
+        int n = Consoles.freeNumber(to.id, frame.openNumbers(to, this));
+        try {
+            Consoles.move(from.id, number, to.id, n);
+        } catch (IOException e) {
+            dirty = true; // 옮기지 못했으면 다음 저장 때 새 파일로 쓴다
+            log("콘솔 파일을 옮기지 못했습니다: " + e.getMessage(), Ui.warn());
+        }
+        number = n;
+        file = Consoles.file(to.id, n);
+    }
+
     private void refillConnBox() {
         connBoxUpdating = true;
         try {
@@ -679,6 +798,7 @@ public class ConsolePanel extends JPanel {
         openCursors.clear();
         exec.submit(() -> Conns.closeQuietly(oldConn));
         setState("연결 안 됨");
+        moveConsoleTo(old, ci);
         info = ci;
         meta = frame.meta(ci);
         schema = null;
@@ -692,6 +812,7 @@ public class ConsolePanel extends JPanel {
         log("접속 변경: " + old.name + " → " + ci.name + "  (" + ci.jdbcUrl() + ")", null);
         loadSchemas();
         frame.updateConsoleTab(this);
+        refreshConsoleBox();
         frame.refreshTree(old);
         editor.requestFocusInWindow();
     }

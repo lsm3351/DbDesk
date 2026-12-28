@@ -4,6 +4,7 @@ import com.dbdesk.core.AppPaths;
 import com.dbdesk.core.ColumnInfo;
 import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.ConnectionStore;
+import com.dbdesk.core.Consoles;
 import com.dbdesk.core.DriverRegistry;
 import com.dbdesk.core.MetaService;
 import com.dbdesk.core.Settings;
@@ -75,7 +76,20 @@ public class MainFrame extends JFrame {
             ConsolePanel c = activeConsole();
             if (c != null) {
                 tree.select(c.info);
+                c.refreshConsoleBox();
                 c.focusEditor();
+            }
+        });
+
+        consoles.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mousePressed(java.awt.event.MouseEvent e) {
+                tabPopup(e);
+            }
+
+            @Override
+            public void mouseReleased(java.awt.event.MouseEvent e) {
+                tabPopup(e);
             }
         });
 
@@ -117,9 +131,9 @@ public class MainFrame extends JFrame {
         tb.setFloatable(false);
         tb.setBorder(BorderFactory.createEmptyBorder(3, 4, 3, 4));
         tb.add(Ui.button("새 접속", Icons.ADD, "접속 추가 (Ctrl+Shift+N)", this::newConnection));
-        tb.add(Ui.button("콘솔", Icons.CONSOLE, "선택한 접속의 SQL 콘솔 열기", () -> {
+        tb.add(Ui.button("새 콘솔", Icons.CONSOLE, "선택한 접속의 콘솔을 하나 더 열기 (Ctrl+T)", () -> {
             ConnectionInfo ci = tree.selectedConnection();
-            if (ci == null) status("왼쪽에서 접속을 먼저 선택하세요."); else openConsole(ci);
+            if (ci == null) status("왼쪽에서 접속을 먼저 선택하세요."); else newConsole(ci);
         }));
         tb.add(Ui.button("새로고침", Icons.REFRESH, "트리 다시 읽기 (F5)", () -> {
             if (tree.tree.getSelectionPath() != null) tree.refreshSelected();
@@ -452,7 +466,6 @@ public class MainFrame extends JFrame {
         return c instanceof ConsolePanel ? (ConsolePanel) c : null;
     }
 
-    /** 이 접속의 콘솔이 있으면 그것을, 없으면 새로 연다. */
     List<ConnectionInfo> connections() {
         return conns;
     }
@@ -477,6 +490,7 @@ public class MainFrame extends JFrame {
         updateConsoleTab(cp);
         consoles.setSelectedComponent(cp);
         updateCenter();
+        cp.refreshConsoleBox();
         cp.focusEditor();
     }
 
@@ -486,12 +500,71 @@ public class MainFrame extends JFrame {
         if (i < 0) return;
         ConnectionInfo ci = cp.info;
         String title = cp.fileConsole ? (cp.isDirty() ? "*" : "") + cp.file().getFileName()
-                : ci.name + (cp.number > 1 ? " (" + cp.number + ")" : "");
+                : consoleLabel(ci, cp.number);
         consoles.setTitleAt(i, title);
         consoles.setIconAt(i, cp.fileConsole ? Icons.FILE_SQL : Icons.dot(ci.production ? Ui.danger() : Icons.dbColor(ci.type)));
-        consoles.setToolTipTextAt(i, cp.fileConsole ? cp.file() + "  →  " + ci.name : ci.jdbcUrl());
+        consoles.setToolTipTextAt(i, cp.fileConsole ? cp.file() + "  →  " + ci.name : ci.name + "  " + ci.jdbcUrl());
     }
 
+    /** 콘솔 하나를 가리킨다: 열려 있으면 open 이 있고, 저장만 돼 있으면 null. */
+    static final class ConsoleRef {
+        final ConnectionInfo ci;
+        final int number;
+        final String label;
+        final ConsolePanel open;
+        private final String saved;
+
+        ConsoleRef(ConnectionInfo ci, int number, String label, ConsolePanel open, String saved) {
+            this.ci = ci;
+            this.number = number;
+            this.label = label;
+            this.open = open;
+            this.saved = saved;
+        }
+
+        String preview() {
+            String s = open != null ? open.preview() : saved;
+            return s.isEmpty() ? "(빈 콘솔)" : s;
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
+
+    private static String consoleLabel(ConnectionInfo ci, int number) {
+        String name = Consoles.name(ci.id, number);
+        return name != null ? name : ci.name + (number > 1 ? " (" + number + ")" : "");
+    }
+
+    /** 이 접속의 콘솔: 열린 것과 저장된 것 모두 (번호 순). SQL 파일 탭은 빼고. */
+    List<ConsoleRef> consolesOf(ConnectionInfo ci) {
+        java.util.TreeMap<Integer, ConsoleRef> all = new java.util.TreeMap<>();
+        for (Consoles.Saved s : Consoles.list(ci.id)) {
+            all.put(s.number, new ConsoleRef(ci, s.number, consoleLabel(ci, s.number), null, s.preview));
+        }
+        for (ConsolePanel c : consoleList()) {
+            if (!c.fileConsole && c.info.id.equals(ci.id)) {
+                all.put(c.number, new ConsoleRef(ci, c.number, consoleLabel(ci, c.number), c, ""));
+            }
+        }
+        return new ArrayList<>(all.values());
+    }
+
+    /** 이 접속에서 열려 있는 콘솔 번호 (except 는 빼고). */
+    Set<Integer> openNumbers(ConnectionInfo ci, ConsolePanel except) {
+        Set<Integer> used = new HashSet<>();
+        for (ConsolePanel c : consoleList()) if (c != except && !c.fileConsole && c.info.id.equals(ci.id)) used.add(c.number);
+        return used;
+    }
+
+    private ConsolePanel findConsole(ConnectionInfo ci, int number) {
+        for (ConsolePanel c : consoleList()) if (!c.fileConsole && c.info.id.equals(ci.id) && c.number == number) return c;
+        return null;
+    }
+
+    /** 이 접속의 콘솔이 열려 있으면 그것을, 없으면 저장된 콘솔을 연다. */
     ConsolePanel openConsole(ConnectionInfo ci) {
         ConsolePanel a = activeConsole();
         if (a != null && !a.fileConsole && a.info.id.equals(ci.id)) return a;
@@ -501,33 +574,141 @@ public class MainFrame extends JFrame {
                 return c;
             }
         }
-        return newConsole(ci);
+        return openConsole(ci, Consoles.defaultNumber(ci.id));
     }
 
-    ConsolePanel newConsole(ConnectionInfo ci) {
-        Set<Integer> used = new HashSet<>();
-        for (ConsolePanel c : consoleList()) if (!c.fileConsole && c.info.id.equals(ci.id)) used.add(c.number);
-        int n = 1;
-        while (used.contains(n)) n++;
-        ConsolePanel cp = new ConsolePanel(this, ci, meta(ci), n);
-        consoles.addTab("", null, cp);
-        updateConsoleTab(cp);
+    /** 번호로 콘솔을 연다. 이미 열려 있으면 그 탭으로 간다. */
+    ConsolePanel openConsole(ConnectionInfo ci, int number) {
+        ConsolePanel cp = findConsole(ci, number);
+        if (cp == null) {
+            cp = new ConsolePanel(this, ci, meta(ci), number);
+            consoles.addTab("", null, cp);
+            updateConsoleTab(cp);
+        }
         consoles.setSelectedComponent(cp);
         updateCenter();
+        cp.refreshConsoleBox();
         cp.focusEditor();
         return cp;
     }
 
+    /** 빈 콘솔을 하나 더 연다. 저장된 콘솔은 그대로 두고 목록에서 고를 수 있다. */
+    ConsolePanel newConsole(ConnectionInfo ci) {
+        return openConsole(ci, Consoles.freeNumber(ci.id, openNumbers(ci, null)));
+    }
+
+    /** 콘솔 메뉴: 이 접속의 콘솔 고르기, 새 콘솔, 이름 바꾸기, 삭제. current 는 메뉴를 연 콘솔 (없으면 null). */
+    void fillConsoleMenu(JMenu menu, ConnectionInfo ci, ConsolePanel current) {
+        menu.removeAll();
+        List<ConsoleRef> all = consolesOf(ci);
+        JMenu del = new JMenu("콘솔 삭제");
+        for (ConsoleRef r : all) {
+            String text = r.label + "   " + r.preview();
+            JMenuItem open = new javax.swing.JRadioButtonMenuItem(text, r.open != null && r.open == activeConsole());
+            open.addActionListener(e -> openConsole(ci, r.number));
+            menu.add(open);
+            JMenuItem d = new JMenuItem(text);
+            d.addActionListener(e -> deleteConsole(ci, r.number));
+            del.add(d);
+        }
+        if (all.isEmpty()) {
+            JMenuItem none = new JMenuItem("저장된 콘솔 없음");
+            none.setEnabled(false);
+            menu.add(none);
+        }
+        menu.addSeparator();
+        JMenuItem add = new JMenuItem("새 콘솔", Icons.ADD);
+        add.addActionListener(e -> newConsole(ci));
+        menu.add(add);
+        if (current != null && !current.fileConsole) {
+            JMenuItem ren = new JMenuItem("이 콘솔 이름 바꾸기");
+            ren.addActionListener(e -> renameConsole(current));
+            menu.add(ren);
+        }
+        del.setEnabled(!all.isEmpty());
+        menu.add(del);
+    }
+
+    void renameConsole(ConsolePanel cp) {
+        String old = Consoles.name(cp.info.id, cp.number);
+        Object s = JOptionPane.showInputDialog(this, "콘솔 이름 (비우면 기본 이름으로)", "콘솔 이름 바꾸기",
+                JOptionPane.PLAIN_MESSAGE, null, null, old == null ? "" : old);
+        if (s == null) return;
+        try {
+            Consoles.rename(cp.info.id, cp.number, s.toString());
+        } catch (IOException e) {
+            Ui.error(this, "이름 저장 실패", e);
+        }
+        updateConsoleTab(cp);
+        cp.refreshConsoleBox();
+    }
+
+    /** 콘솔을 삭제한다. 열려 있으면 닫고, 저장된 파일은 _deleted 폴더로 옮긴다. */
+    void deleteConsole(ConnectionInfo ci, int number) {
+        ConsoleRef ref = null;
+        for (ConsoleRef r : consolesOf(ci)) if (r.number == number) ref = r;
+        if (ref == null) return;
+        boolean empty = ref.open != null ? ref.open.editor.getText().isBlank() : ref.saved.isEmpty();
+        if (!empty && !Ui.confirm(this, "콘솔 삭제", "'" + ref.label + "' 콘솔을 삭제할까요?\n\n    " + ref.preview()
+                + "\n\n파일은 아래 폴더로 옮겨 두므로 필요하면 되찾을 수 있습니다.\n" + Consoles.deletedDir())) return;
+        if (ref.open != null && !closeConsole(ref.open)) return;
+        try {
+            Consoles.delete(ci.id, number);
+            status("'" + ref.label + "' 콘솔을 삭제했습니다.");
+        } catch (IOException e) {
+            Ui.error(this, "콘솔 삭제 실패", e);
+        }
+        if (activeConsole() != null) activeConsole().refreshConsoleBox();
+    }
+
     private void closeConsole(int i) {
         Component c = consoles.getComponentAt(i);
-        if (c instanceof ConsolePanel) {
-            ConsolePanel cp = (ConsolePanel) c;
-            if (!cp.canClose()) return;
-            cp.close();
-            consoles.remove(i);
-            tree.repaintConn(cp.info);
+        if (c instanceof ConsolePanel) closeConsole((ConsolePanel) c);
+    }
+
+    /** 콘솔 탭을 닫는다 (내용은 저장됨). 사용자가 그만두면 false. */
+    private boolean closeConsole(ConsolePanel cp) {
+        if (!cp.canClose()) return false;
+        boolean active = cp == activeConsole();
+        cp.close();
+        consoles.remove(cp);
+        tree.repaintConn(cp.info);
+        if (active) { // 같은 접속의 콘솔이 남아 있으면 그쪽으로
+            ConsolePanel a = activeConsole();
+            if (a != null && !a.info.id.equals(cp.info.id)) {
+                for (ConsolePanel c : consoleList()) {
+                    if (c.info.id.equals(cp.info.id)) {
+                        consoles.setSelectedComponent(c);
+                        break;
+                    }
+                }
+            }
         }
         updateCenter();
+        if (activeConsole() != null) activeConsole().refreshConsoleBox();
+        return true;
+    }
+
+    /** 콘솔 탭 오른쪽 클릭. */
+    private void tabPopup(java.awt.event.MouseEvent e) {
+        if (!e.isPopupTrigger()) return;
+        int i = consoles.indexAtLocation(e.getX(), e.getY());
+        if (i < 0 || !(consoles.getComponentAt(i) instanceof ConsolePanel)) return;
+        ConsolePanel cp = (ConsolePanel) consoles.getComponentAt(i);
+        javax.swing.JPopupMenu m = new javax.swing.JPopupMenu();
+        JMenu pick = new JMenu("콘솔");
+        fillConsoleMenu(pick, cp.info, cp);
+        m.add(pick);
+        m.addSeparator();
+        JMenuItem close = new JMenuItem("닫기");
+        close.addActionListener(a -> closeConsole(cp));
+        m.add(close);
+        if (!cp.fileConsole) {
+            JMenuItem del = new JMenuItem("콘솔 삭제");
+            del.addActionListener(a -> deleteConsole(cp.info, cp.number));
+            m.add(del);
+        }
+        m.show(consoles, e.getX(), e.getY());
     }
 
     private void updateCenter() {

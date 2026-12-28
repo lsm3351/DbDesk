@@ -556,6 +556,9 @@ public class DbTreePanel extends JPanel {
             ConnectionInfo ci = ((ConnData) o).ci;
             m.add(item("콘솔 열기", () -> frame.openConsole(ci)));
             m.add(item("새 콘솔", () -> frame.newConsole(ci)));
+            javax.swing.JMenu consoles = new javax.swing.JMenu("콘솔 선택");
+            frame.fillConsoleMenu(consoles, ci, null);
+            m.add(consoles);
             m.addSeparator();
             m.add(item("편집", () -> frame.editConnection(ci)));
             m.add(item("복제", () -> frame.duplicateConnection(ci)));

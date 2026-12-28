@@ -188,6 +188,19 @@ public final class Icons {
         g.fill(p);
     });
 
+    /** 삭제 (휴지통). */
+    public static final Icon TRASH = icon(16, (g, s) -> {
+        g.setColor(new Color(0x8A8F98));
+        g.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g.drawLine(2, 4, 14, 4);
+        g.drawLine(6, 2, 10, 2);
+        g.drawLine(4, 4, 5, 14);
+        g.drawLine(12, 4, 11, 14);
+        g.drawLine(5, 14, 11, 14);
+        g.drawLine(7, 7, 7, 11);
+        g.drawLine(9, 7, 9, 11);
+    });
+
     public static final Icon SEARCH = icon(16, (g, s) -> {
         g.setColor(new Color(0x757575));
         g.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
