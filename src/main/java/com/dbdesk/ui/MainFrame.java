@@ -49,7 +49,7 @@ public class MainFrame extends JFrame {
     private final List<String> folders;
     private final Map<String, MetaService> metas = new HashMap<>();
     private final DbTreePanel tree;
-    private final JTabbedPane consoles = new JTabbedPane();
+    private final DragTabbedPane consoles = new DragTabbedPane();
     private final JPanel center = new JPanel(new CardLayout());
     private final JLabel status = new JLabel(" ");
     private final JSplitPane split;
@@ -73,6 +73,7 @@ public class MainFrame extends JFrame {
         consoles.putClientProperty(FlatClientProperties.TABBED_PANE_SCROLL_BUTTONS_POLICY, "asNeeded");
         consoles.setTabLayoutPolicy(JTabbedPane.SCROLL_TAB_LAYOUT);
         consoles.addChangeListener(e -> {
+            if (consoles.isMoving()) return; // 순서만 바뀜
             ConsolePanel c = activeConsole();
             if (c != null) {
                 tree.select(c.info);
@@ -854,6 +855,7 @@ public class MainFrame extends JFrame {
         sb.append("\n[마우스]\n");
         sb.append("  Alt+드래그            열(사각형) 선택  (가운데 버튼 드래그도 같음)\n");
         sb.append("  열 선택 중 입력        선택한 모든 줄에 같이 입력 / 삭제 / 붙여넣기\n");
+        sb.append("  콘솔 탭을 좌우로 드래그  탭 순서 바꾸기 (Esc 취소)\n");
         sb.append("\n[결과 그리드]\n");
         sb.append("  Ctrl+C 복사, Ctrl+Shift+C 헤더 포함 복사, Ctrl+F 결과 거르기, Enter/더블클릭 값 보기\n");
         sb.append("\n문장 구분: 세미콜론(;), 빈 줄(설정에서 끌 수 있음), '/' 만 있는 줄.\n");

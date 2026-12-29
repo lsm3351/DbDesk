@@ -51,6 +51,47 @@ public final class TestAccess {
         return count[0];
     }
 
+    /**
+     * 탭 a, b, c, d, e 중 하나를 fromX 에서 toX 로 끌어 놓은 뒤의 순서. x 는 탭 번호 + 탭 안의 위치(0~1).
+     * 보고 있는 탭에는 * 를, 그 탭이 창에서 떨어졌다 붙었으면 끝에 ! 를 붙인다.
+     */
+    public static String tabDrag(int selected, double fromX, double toX, int dy) {
+        DragTabbedPane t = new DragTabbedPane();
+        t.setTabLayoutPolicy(javax.swing.JTabbedPane.SCROLL_TAB_LAYOUT);
+        boolean[] removed = new boolean[1];
+        for (String s : "a b c d e".split(" ")) t.addTab(s, new javax.swing.JPanel());
+        t.setSelectedIndex(selected);
+        t.setSize(900, 200);
+        t.doLayout();
+        java.awt.Component sel = t.getSelectedComponent();
+        t.addContainerListener(new java.awt.event.ContainerAdapter() {
+            @Override
+            public void componentRemoved(java.awt.event.ContainerEvent e) {
+                if (e.getChild() == sel) removed[0] = true;
+            }
+        });
+        java.awt.Point a = tabPoint(t, fromX);
+        java.awt.Point b = tabPoint(t, toX);
+        mouse(t, java.awt.event.MouseEvent.MOUSE_PRESSED, a.x, a.y);
+        mouse(t, java.awt.event.MouseEvent.MOUSE_DRAGGED, (a.x + b.x) / 2, a.y);
+        mouse(t, java.awt.event.MouseEvent.MOUSE_DRAGGED, b.x, b.y + dy);
+        mouse(t, java.awt.event.MouseEvent.MOUSE_RELEASED, b.x, b.y + dy);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < t.getTabCount(); i++) sb.append(t.getComponentAt(i) == t.getSelectedComponent() ? "*" : "").append(t.getTitleAt(i));
+        return sb + (removed[0] ? "!" : "");
+    }
+
+    private static java.awt.Point tabPoint(javax.swing.JTabbedPane t, double x) {
+        java.awt.Rectangle r = t.getBoundsAt((int) x);
+        return new java.awt.Point(r.x + (int) (r.width * (x - (int) x)), r.y + r.height / 2);
+    }
+
+    private static void mouse(java.awt.Component c, int id, int x, int y) {
+        int mods = id == java.awt.event.MouseEvent.MOUSE_RELEASED ? 0 : java.awt.event.InputEvent.BUTTON1_DOWN_MASK;
+        c.dispatchEvent(new java.awt.event.MouseEvent(c, id, System.currentTimeMillis(), mods, x, y, 1, false,
+                id == java.awt.event.MouseEvent.MOUSE_DRAGGED ? 0 : java.awt.event.MouseEvent.BUTTON1));
+    }
+
     public static int match(String name, String entered) {
         return SqlCompletionProvider.match(name, "", entered, entered.toLowerCase(Locale.ROOT), false);
     }

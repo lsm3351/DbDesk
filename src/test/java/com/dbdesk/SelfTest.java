@@ -149,6 +149,11 @@ public class SelfTest {
         check("match prefix", "2", com.dbdesk.ui.TestAccess.match("MENU_AUTH", "menu"));
         check("match none", "0", com.dbdesk.ui.TestAccess.match("EMP", "menu"));
         check("list fill cost", true, com.dbdesk.ui.TestAccess.listFillCost(500) <= 4);
+        check("tab drag right", "bc*ade", com.dbdesk.ui.TestAccess.tabDrag(0, 0.3, 2.9, 0));
+        check("tab drag left", "a*ebcd", com.dbdesk.ui.TestAccess.tabDrag(4, 4.3, 1.1, 0));
+        check("tab drag to end", "acde*b", com.dbdesk.ui.TestAccess.tabDrag(1, 1.3, 4.9, 0));
+        check("tab drag same place", "ab*cde", com.dbdesk.ui.TestAccess.tabDrag(2, 2.2, 2.9, 0));
+        check("tab drag far away", "*abcde", com.dbdesk.ui.TestAccess.tabDrag(0, 0.3, 3.9, 150));
         check("match exact", "0", com.dbdesk.ui.TestAccess.match("MENU", "menu"));
     }
 
