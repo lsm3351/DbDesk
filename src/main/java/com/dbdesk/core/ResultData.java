@@ -1,6 +1,7 @@
 package com.dbdesk.core;
 
 import java.lang.reflect.Method;
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -166,6 +167,12 @@ public class ResultData {
         return st;
     }
 
+    /** 첫 페이지를 읽다가 오류가 났을 때: 남은 행이 있는 결과로 보고 closeCursor 가 서버에서 멈추고 닫게 한다. */
+    public void failed(Statement st) {
+        this.st = st;
+        hasMore = true;
+    }
+
     /** 연결을 강제로 끊었을 때: 닫으려고 기다리지 않고 커서를 버린다. */
     public void abandon() {
         rs = null;
@@ -180,21 +187,27 @@ public class ResultData {
         ResultSet rs = this.rs;
         Statement st = this.st;
         if (rs == null && st == null) return;
-        try {
-            // MariaDB 는 스트리밍 결과를 닫을 때 남은 행을 모두 읽으므로, 먼저 쿼리를 취소한다
-            if (hasMore && db == DbType.MARIADB && st != null) st.cancel();
-        } catch (SQLException ignored) {
-            // 무시
-        }
+        // MariaDB 는 스트리밍 결과를 닫을 때 남은 행을 모두 읽으므로, 먼저 서버에서 멈춘다
+        boolean killed = hasMore && db == DbType.MARIADB && st != null && Conns.killMariaDbQuery(st);
         try {
             if (rs != null) rs.close();
         } catch (SQLException ignored) {
             // 무시
         }
+        Connection c = null;
         try {
+            if (killed) c = st.getConnection();
             if (st != null) st.close();
         } catch (SQLException ignored) {
             // 무시
+        }
+        if (c != null) {
+            // 행이 얼마 안 남아 이미 다 보낸 뒤였다면 취소가 다음 문장에 걸릴 수 있으므로, 빈 문장이 대신 받게 한다
+            try (Statement s = c.createStatement()) {
+                s.execute("SELECT 1");
+            } catch (SQLException ignored) {
+                // 취소를 받았거나 연결이 끊김 (다음 실행 때 확인한다)
+            }
         }
         this.rs = null;
         this.st = null;

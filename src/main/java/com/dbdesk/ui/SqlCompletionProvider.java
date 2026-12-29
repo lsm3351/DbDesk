@@ -140,11 +140,12 @@ class SqlCompletionProvider extends DefaultCompletionProvider {
 
         Set<String> seen = new HashSet<>();
         for (SqlTables.TableRef r : refs) {
-            String s = r.schema == null ? schema : r.normSchema(db);
-            String key = s + "." + r.normName(db);
-            if (!seen.add(key)) continue;
+            // 적힌 대소문자와 실제 이름이 다를 수 있으므로 (MariaDB) 목록에서 실제 이름을 찾는다
+            String s = r.schema == null ? schema : schemaName(r.schema, db);
+            String t = tableName(s, r.nameQuoted ? r.name : r.normName(db), db);
+            if (!seen.add(s + "." + t)) continue;
             String owner = r.alias != null ? r.alias : r.name;
-            for (ColumnInfo c : console.columnsFor(s, r.normName(db))) addColumn(out, c, entered, lower, korean, db, owner, caseHint);
+            for (ColumnInfo c : console.columnsFor(s, t)) addColumn(out, c, entered, lower, korean, db, owner, caseHint);
         }
         if (!entered.isEmpty() || out.isEmpty()) {
             for (TableInfo t : console.tablesFor(schema)) addTable(out, t, entered, lower, korean, db, caseHint);
@@ -185,7 +186,9 @@ class SqlCompletionProvider extends DefaultCompletionProvider {
 
     /** 그 스키마 테이블 목록에 있으면 실제 이름, 없으면 DB 규칙대로 바꾼 이름. */
     private String tableName(String schema, String typed, DbType db) {
-        for (TableInfo t : console.tablesWait(schema)) if (t.name.equalsIgnoreCase(typed)) return t.name;
+        List<TableInfo> tables = console.tablesWait(schema);
+        for (TableInfo t : tables) if (t.name.equals(typed)) return t.name;
+        for (TableInfo t : tables) if (t.name.equalsIgnoreCase(typed)) return t.name;
         return db.normalize(typed, false);
     }
     private void addColumn(List<Completion> out, ColumnInfo c, String entered, String lower, boolean korean,

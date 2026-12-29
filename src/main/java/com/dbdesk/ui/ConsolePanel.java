@@ -791,12 +791,8 @@ public class ConsolePanel extends JPanel {
         for (ResultPanel rp : new ArrayList<>(results)) {
             results.remove(rp);
             bottom.remove(rp);
-            exec.submit(() -> release(rp.data));
         }
-        Connection oldConn = conn;
-        conn = null;
-        openCursors.clear();
-        exec.submit(() -> Conns.closeQuietly(oldConn));
+        discardConnection();
         setState("연결 안 됨");
         moveConsoleTo(old, ci);
         info = ci;
@@ -879,7 +875,8 @@ public class ConsolePanel extends JPanel {
         exec.submit(() -> {
             try {
                 releaseForMariaDb();
-                if (conn != null) info.type.applySchema(conn, s);
+                Connection c = conn; // 끊어졌으면 다음 접속 때 이 스키마로 붙는다
+                if (c != null && !c.isClosed()) info.type.applySchema(c, s);
                 schema = s;
                 log("스키마 변경: " + s, null);
             } catch (SQLException e) {
@@ -1214,8 +1211,38 @@ public class ConsolePanel extends JPanel {
     }
 
     private void release(ResultData d) {
-        d.closeCursor();
+        try (Conns.Guard g = guard()) {
+            d.closeCursor();
+        }
         openCursors.remove(d);
+    }
+
+    /**
+     * 커서 닫기와 연결 확인을 지켜본다. 연결이 죽었거나 남은 행이 많으면 끝없이 걸릴 수 있으므로, 5초가 넘으면 연결을 끊고 새로 접속하게 한다.
+     * 커밋하지 않은 변경이 있으면 끊지 않고 알리기만 한다.
+     */
+    private Conns.Guard guard() {
+        Connection c = conn;
+        return Conns.guard(5000, () -> {
+            if (c == null) return;
+            if (txPending) {
+                log("이전 결과를 정리하는 데 오래 걸립니다. 커밋하지 않은 변경이 있어 연결을 끊지 않고 기다립니다.\n"
+                        + "           기다리지 않으려면 취소를 두 번 누르세요. (커밋하지 않은 변경은 롤백됩니다)", Ui.warn());
+            } else {
+                Conns.kill(null, c);
+            }
+        });
+    }
+
+    /** 이 콘솔의 커넥션을 버린다 (콘솔을 닫거나 접속을 바꿀 때). 열린 결과가 있으면 다 읽지 않고 끊는다. */
+    private void discardConnection() {
+        Connection c = conn;
+        conn = null;
+        boolean open = !openCursors.isEmpty();
+        for (ResultData d : openCursors) d.abandon();
+        openCursors.clear();
+        if (open) Conns.kill(null, c);
+        else exec.submit(() -> Conns.closeQuietly(c));
     }
 
     /** MariaDB 는 커서가 열린 채 다른 문장을 실행하면 남은 행을 전부 메모리로 읽으므로, 먼저 닫는다. */
@@ -1260,11 +1287,13 @@ public class ConsolePanel extends JPanel {
             long t0 = System.currentTimeMillis();
             Statement st = null;
             boolean keep = false;
+            ResultData reading = null;
             String status = "OK";
             try {
                 if (lastOpen != null) release(lastOpen); // 앞 결과의 남은 행이 다음 실행을 막지 않게
                 lastOpen = null;
                 releaseForMariaDb();
+                if (c.isClosed()) c = ensureConnection(r); // 앞 결과를 정리하다 끊었을 때
                 st = c.createStatement();
                 r.st = st;
                 st.setFetchSize(Math.min(Settings.pageSize, 1000));
@@ -1282,7 +1311,9 @@ public class ConsolePanel extends JPanel {
                 while (!r.dead) {
                     if (isRs) {
                         ResultData d = new ResultData(execSql, info.type);
+                        reading = d;
                         d.read(st.getResultSet(), Settings.pageSize);
+                        reading = null;
                         if (r.dead) break;
                         d.elapsedMs = System.currentTimeMillis() - t0;
                         if (pgBuffered && d.rows.size() + (d.hasMore ? 1 : 0) >= 100_000) d.truncated = true;
@@ -1338,7 +1369,10 @@ public class ConsolePanel extends JPanel {
                 }
             } finally {
                 r.st = null;
-                if (!keep && st != null) {
+                if (reading != null && !r.dead && conn == c) { // 읽다가 오류: 그냥 닫으면 남은 행을 끝까지 읽을 수 있다
+                    reading.failed(st);
+                    release(reading);
+                } else if (!keep && st != null) {
                     try {
                         st.close();
                     } catch (SQLException | RuntimeException ignored) {
@@ -1393,9 +1427,11 @@ public class ConsolePanel extends JPanel {
             try {
                 ok = !old.isClosed();
                 if (ok && System.currentTimeMillis() - lastUse > 30_000) {
-                    releaseForMariaDb();
                     r.phase = "연결 확인 중";
-                    ok = old.isValid(5);
+                    releaseForMariaDb();
+                    try (Conns.Guard g = guard()) { // MariaDB 드라이버는 isValid 의 제한 시간을 지키지 않는다
+                        ok = !old.isClosed() && old.isValid(5);
+                    }
                     r.phase = "실행 중";
                 }
             } catch (SQLException e) {
@@ -1406,9 +1442,9 @@ public class ConsolePanel extends JPanel {
             boolean lost = txPending;
             dropConnection(old);
             if (lost) {
-                throw new SQLException("쉬는 동안 연결이 끊어져 커밋하지 않은 변경이 롤백됐습니다. 확인한 뒤 다시 실행하세요.");
+                throw new SQLException("연결이 끊어져 커밋하지 않은 변경이 롤백됐습니다. 확인한 뒤 다시 실행하세요.");
             }
-            log(r, "쉬는 동안 연결이 끊어져 새로 접속합니다.", Ui.warn());
+            log(r, "이전 연결이 끊어졌거나 응답이 없어 새로 접속합니다.", Ui.warn());
         }
         log(r, "접속 중 ...", Ui.gray());
         r.phase = "접속 중";
@@ -1691,12 +1727,7 @@ public class ConsolePanel extends JPanel {
         // 해제하지 않으면 메인 창이 자동완성을 통해 이 콘솔과 조회 결과를 계속 붙들고 있다
         if (autoCompletion != null) autoCompletion.uninstall();
         autoCompletion = null;
-        Connection c = conn;
-        conn = null;
-        exec.submit(() -> {
-            for (ResultData d : openCursors) release(d);
-            Conns.closeQuietly(c);
-        });
+        discardConnection();
         exec.shutdown();
     }
 

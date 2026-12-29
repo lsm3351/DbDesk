@@ -79,7 +79,10 @@ public class MetaService {
         Connection old = conn;
         if (old != null && now - lastUse > 60_000) {
             try {
-                if (!old.isValid(3)) closeQuietly();
+                // MariaDB 드라이버는 isValid 의 제한 시간을 지키지 않으므로 소켓 제한 시간을 잠깐 줄인다
+                Conns.networkTimeout(old, 5_000);
+                if (old.isValid(3)) Conns.networkTimeout(old, NET_TIMEOUT_MS);
+                else closeQuietly();
             } catch (SQLException e) {
                 closeQuietly();
             }
@@ -226,17 +229,18 @@ public class MetaService {
             String pattern = esc == null || esc.isEmpty() ? table
                     : table.replace(esc, esc + esc).replace("_", esc + "_").replace("%", esc + "%");
             List<ColumnInfo> out = new ArrayList<>();
+            List<ColumnInfo> loose = new ArrayList<>(); // 대소문자만 다른 테이블 (이름을 소문자로 저장하는 MariaDB 등)
             try (ResultSet rs = cat ? md.getColumns(schema, null, pattern, "%") : md.getColumns(null, schema, pattern, "%")) {
                 while (rs.next()) {
                     String tn = rs.getString("TABLE_NAME");
-                    if (tn != null && !tn.equals(table)) continue;
+                    if (tn != null && !tn.equalsIgnoreCase(table)) continue;
                     String name = rs.getString("COLUMN_NAME");
-                    out.add(new ColumnInfo(name, rs.getString("TYPE_NAME"), rs.getInt("COLUMN_SIZE"),
+                    (tn == null || tn.equals(table) ? out : loose).add(new ColumnInfo(name, rs.getString("TYPE_NAME"), rs.getInt("COLUMN_SIZE"),
                             rs.getInt("DECIMAL_DIGITS"), !"NO".equals(rs.getString("IS_NULLABLE")),
                             pks.contains(name), cm.get(name.toUpperCase(Locale.ROOT))));
                 }
             }
-            return out;
+            return out.isEmpty() ? loose : out;
         });
     }
 
