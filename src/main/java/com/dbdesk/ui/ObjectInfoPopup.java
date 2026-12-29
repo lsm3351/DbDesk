@@ -6,6 +6,7 @@ import com.dbdesk.core.MetaService;
 import com.dbdesk.core.SqlTables;
 import com.dbdesk.core.TableInfo;
 
+import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JComponent;
@@ -18,12 +19,14 @@ import javax.swing.JTextField;
 import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
+import javax.swing.TransferHandler;
 import javax.swing.UIManager;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableRowSorter;
+import javax.swing.text.DefaultEditorKit;
 import javax.swing.text.JTextComponent;
 import java.awt.BorderLayout;
 import java.awt.Color;
@@ -35,6 +38,9 @@ import java.awt.GraphicsConfiguration;
 import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.Window;
+import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.Transferable;
+import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
@@ -42,6 +48,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.IntConsumer;
 
 /** F2: 커서 위치의 테이블/컬럼 정보 (스키마, 코멘트, 컬럼 목록) 를 띄우는 작은 창. */
 final class ObjectInfoPopup {
@@ -249,30 +256,8 @@ final class ObjectInfoPopup {
 
         // ---- 컬럼 표
         Model model = new Model(f.columns);
-        JTable table = new JTable(model);
-        table.setAutoCreateRowSorter(false);
         TableRowSorter<Model> sorter = new TableRowSorter<>(model);
-        table.setRowSorter(sorter);
-        table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
-        table.setFillsViewportHeight(true);
-        table.getTableHeader().setReorderingAllowed(false);
-        int[] widths = {34, 170, 190, 46, 34, 260};
-        for (int i = 0; i < widths.length; i++) table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
-        DefaultTableCellRenderer center = new DefaultTableCellRenderer();
-        center.setHorizontalAlignment(JLabel.CENTER);
-        table.getColumnModel().getColumn(0).setCellRenderer(center);
-        table.getColumnModel().getColumn(3).setCellRenderer(center);
-        table.getColumnModel().getColumn(4).setCellRenderer(center);
-        DefaultTableCellRenderer nameR = new DefaultTableCellRenderer() {
-            @Override
-            public Component getTableCellRendererComponent(JTable tb, Object v, boolean sel, boolean foc, int r, int c) {
-                super.getTableCellRendererComponent(tb, v, sel, foc, r, c);
-                ColumnInfo ci = model.cols.get(tb.convertRowIndexToModel(r));
-                setFont(getFont().deriveFont(ci.pk ? Font.BOLD : Font.PLAIN));
-                return this;
-            }
-        };
-        table.getColumnModel().getColumn(1).setCellRenderer(nameR);
+        JTable table = columnTable(model, sorter, n -> console.frame.status("셀 " + n + "개를 복사했습니다."));
         JScrollPane sp = new JScrollPane(table);
         int rowH = table.getRowHeight();
         int visibleRows = Math.max(3, Math.min(f.columns.size(), 14));
@@ -291,7 +276,7 @@ final class ObjectInfoPopup {
                         return c.name.toLowerCase(Locale.ROOT).contains(q) || c.comment.toLowerCase(Locale.ROOT).contains(q);
                     }
                 });
-                if (table.getRowCount() > 0) table.setRowSelectionInterval(0, 0);
+                if (table.getRowCount() > 0) selectCell(table, 0);
             }
 
             public void insertUpdate(DocumentEvent e) { apply(); }
@@ -299,7 +284,7 @@ final class ObjectInfoPopup {
             public void changedUpdate(DocumentEvent e) { }
         });
         JButton copyNames = new JButton("컬럼 이름 복사");
-        copyNames.setToolTipText("선택한 컬럼(없으면 전체)을 , 로 이어 복사");
+        copyNames.setToolTipText("여러 줄을 선택했으면 그 컬럼만, 아니면 전체를 , 로 이어 복사");
         copyNames.addActionListener(e -> {
             int[] rows = table.getSelectedRows();
             StringBuilder sb = new StringBuilder();
@@ -338,6 +323,15 @@ final class ObjectInfoPopup {
                 JComponent.WHEN_IN_FOCUSED_WINDOW);
         filter.registerKeyboardAction(e -> moveSel(table, 1), KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0), JComponent.WHEN_FOCUSED);
         filter.registerKeyboardAction(e -> moveSel(table, -1), KeyStroke.getKeyStroke(KeyEvent.VK_UP, 0), JComponent.WHEN_FOCUSED);
+        filter.getActionMap().put(DefaultEditorKit.copyAction, new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) { // 찾기 칸에서 고른 글자가 없으면 표에서 선택한 셀을
+                if (filter.getSelectionStart() != filter.getSelectionEnd()) filter.copy();
+                else TransferHandler.getCopyAction().actionPerformed(new ActionEvent(table, ActionEvent.ACTION_PERFORMED, "copy"));
+            }
+        });
+        // 표의 F2 는 원래 '셀 편집' 이라 창 닫기까지 오지 않는다
+        table.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(KeyStroke.getKeyStroke("F2"), "none");
         d.addWindowListener(new WindowAdapter() {
             @Override
             public void windowDeactivated(WindowEvent e) {
@@ -370,13 +364,12 @@ final class ObjectInfoPopup {
         }
         d.setLocation(at);
 
-        // 커서가 컬럼 위였으면 그 줄 선택
+        // 커서가 컬럼 위였으면 그 컬럼 이름 선택
         int sel = 0;
         if (focus != null) sel = f.columns.indexOf(focus);
         if (table.getRowCount() > 0) {
             int vr = table.convertRowIndexToView(Math.max(0, sel));
-            table.setRowSelectionInterval(vr, vr);
-            table.scrollRectToVisible(table.getCellRect(vr, 0, true));
+            selectCell(table, vr);
         }
         d.setVisible(true);
         filter.requestFocusInWindow();
@@ -386,11 +379,80 @@ final class ObjectInfoPopup {
         int n = t.getRowCount();
         if (n == 0) return;
         int r = Math.max(0, Math.min(n - 1, t.getSelectedRow() + dir));
-        t.setRowSelectionInterval(r, r);
-        t.scrollRectToVisible(t.getCellRect(r, 0, true));
+        selectCell(t, r);
     }
 
-    private static final class Model extends AbstractTableModel {
+    /** r 줄의 셀 하나를 고른다. 칸은 지금 고른 칸 그대로, 없으면 컬럼 이름. */
+    private static void selectCell(JTable t, int r) {
+        int c = t.getSelectedColumn();
+        t.changeSelection(r, c < 0 ? 1 : c, false, false);
+    }
+
+    /** 컬럼 표. 셀 단위로 선택하고 (드래그하면 범위), 복사하면 선택한 셀의 내용만 나간다. */
+    static JTable columnTable(Model model, TableRowSorter<Model> sorter, IntConsumer copied) {
+        JTable table = new JTable(model);
+        table.setAutoCreateRowSorter(false);
+        table.setRowSorter(sorter);
+        table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+        table.setCellSelectionEnabled(true);
+        table.setTransferHandler(new TransferHandler() {
+            @Override
+            public int getSourceActions(JComponent c) {
+                return COPY;
+            }
+
+            @Override
+            protected Transferable createTransferable(JComponent c) {
+                String s = selectedText(table);
+                return s == null ? null : new StringSelection(s);
+            }
+
+            @Override
+            protected void exportDone(JComponent c, Transferable data, int action) {
+                if (action == COPY) copied.accept(table.getSelectedRowCount() * table.getSelectedColumnCount());
+            }
+        });
+        table.setFillsViewportHeight(true);
+        table.getTableHeader().setReorderingAllowed(false);
+        int[] widths = {34, 170, 190, 46, 34, 260};
+        for (int i = 0; i < widths.length; i++) table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+        DefaultTableCellRenderer center = new DefaultTableCellRenderer();
+        center.setHorizontalAlignment(JLabel.CENTER);
+        table.getColumnModel().getColumn(0).setCellRenderer(center);
+        table.getColumnModel().getColumn(3).setCellRenderer(center);
+        table.getColumnModel().getColumn(4).setCellRenderer(center);
+        DefaultTableCellRenderer nameR = new DefaultTableCellRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(JTable tb, Object v, boolean sel, boolean foc, int r, int c) {
+                super.getTableCellRendererComponent(tb, v, sel, foc, r, c);
+                ColumnInfo ci = model.cols.get(tb.convertRowIndexToModel(r));
+                setFont(getFont().deriveFont(ci.pk ? Font.BOLD : Font.PLAIN));
+                return this;
+            }
+        };
+        table.getColumnModel().getColumn(1).setCellRenderer(nameR);
+        return table;
+    }
+
+    /** 선택한 셀의 내용: 가로는 탭, 세로는 줄바꿈으로 잇는다 (엑셀에 그대로 붙음). 선택이 없으면 null. */
+    static String selectedText(JTable t) {
+        int[] rows = t.getSelectedRows();
+        int[] cols = t.getSelectedColumns();
+        if (rows.length == 0 || cols.length == 0) return null;
+        boolean one = rows.length == 1 && cols.length == 1;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < rows.length; i++) {
+            if (i > 0) sb.append('\n');
+            for (int k = 0; k < cols.length; k++) {
+                if (k > 0) sb.append('\t');
+                String s = String.valueOf(t.getValueAt(rows[i], cols[k]));
+                sb.append(one ? s : s.replaceAll("[\\t\\r\\n]+", " ")); // 여러 줄 코멘트가 칸을 밀지 않게
+            }
+        }
+        return sb.toString();
+    }
+
+    static final class Model extends AbstractTableModel {
         private static final String[] NAMES = {"#", "컬럼", "타입", "NULL", "PK", "코멘트"};
         final List<ColumnInfo> cols;
 

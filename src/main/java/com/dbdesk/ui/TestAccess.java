@@ -81,6 +81,35 @@ public final class TestAccess {
         return sb + (removed[0] ? "!" : "");
     }
 
+    /** F2 정보 창의 표에서 (r1,c1) 셀부터 (r2,c2) 셀까지 끌고 복사했을 때 나가는 글. 탭은 >, 줄바꿈은 / 로. */
+    public static String infoCopy(int r1, int c1, int r2, int c2) {
+        List<com.dbdesk.core.ColumnInfo> cols = java.util.Arrays.asList(
+                new com.dbdesk.core.ColumnInfo("ID", "INT", 0, 0, false, true, "번호"),
+                new com.dbdesk.core.ColumnInfo("NAME", "VARCHAR", 50, 0, true, false, "이름\n(한글)"),
+                new com.dbdesk.core.ColumnInfo("AMT", "NUMBER", 10, 2, true, false, ""));
+        ObjectInfoPopup.Model m = new ObjectInfoPopup.Model(cols);
+        javax.swing.JTable t = ObjectInfoPopup.columnTable(m, new javax.swing.table.TableRowSorter<>(m), n -> { });
+        t.changeSelection(r1, c1, false, false); // 누르기
+        if (r1 != r2 || c1 != c2) t.changeSelection(r2, c2, false, true); // 끌기
+        return ObjectInfoPopup.selectedText(t).replace('\t', '>').replace('\n', '/');
+    }
+
+    /** exe 용 .ico 에 든 그림들: "폭:비트맵 폭" 목록. 파일 길이가 맞지 않으면 끝에 ! 를 붙인다. */
+    public static String icon() throws java.io.IOException {
+        byte[] b = AppIcon.ico();
+        java.nio.ByteBuffer d = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        StringBuilder sb = new StringBuilder();
+        int end = 0;
+        for (int i = 0; i < d.getShort(4); i++) {
+            int e = 6 + 16 * i;
+            int at = d.getInt(e + 12);
+            end = at + d.getInt(e + 8);
+            boolean png = (b[at] & 0xff) == 0x89;
+            sb.append(i > 0 ? " " : "").append(b[e] & 0xff).append(':').append(png ? "png" : String.valueOf(d.getInt(at + 4)));
+        }
+        return sb + (end == b.length ? "" : "!");
+    }
+
     private static java.awt.Point tabPoint(javax.swing.JTabbedPane t, double x) {
         java.awt.Rectangle r = t.getBoundsAt((int) x);
         return new java.awt.Point(r.x + (int) (r.width * (x - (int) x)), r.y + r.height / 2);

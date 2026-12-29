@@ -138,7 +138,7 @@ public class SelfTest {
         check("strip leading", "select 1", com.dbdesk.core.SqlComments.stripLeading("#설명\n-- 또\nselect 1", o));
     }
 
-    static void objectInfo() {
+    static void objectInfo() throws Exception {
         check("ident caret mid", "[e, ename]", com.dbdesk.ui.TestAccess.identAt("select e.ename from emp e", 11));
         check("ident caret on alias", "[e]", com.dbdesk.ui.TestAccess.identAt("select e.ename from emp e", 8));
         check("ident 3 parts", "[hr, emp, sal]", com.dbdesk.ui.TestAccess.identAt("x hr.emp.sal y", 10));
@@ -149,6 +149,12 @@ public class SelfTest {
         check("match prefix", "2", com.dbdesk.ui.TestAccess.match("MENU_AUTH", "menu"));
         check("match none", "0", com.dbdesk.ui.TestAccess.match("EMP", "menu"));
         check("list fill cost", true, com.dbdesk.ui.TestAccess.listFillCost(500) <= 4);
+        check("info copy cell", "NAME", com.dbdesk.ui.TestAccess.infoCopy(1, 1, 1, 1));
+        check("info copy cell raw", "이름/(한글)", com.dbdesk.ui.TestAccess.infoCopy(1, 5, 1, 5));
+        check("info copy vertical", "ID/NAME/AMT", com.dbdesk.ui.TestAccess.infoCopy(0, 1, 2, 1));
+        check("info copy horizontal", "NAME>VARCHAR(50)>Y>>이름 (한글)", com.dbdesk.ui.TestAccess.infoCopy(1, 1, 1, 5));
+        check("info copy range up", "ID>INT/NAME>VARCHAR(50)", com.dbdesk.ui.TestAccess.infoCopy(1, 2, 0, 1));
+        check("app icon", "16:16 20:20 24:24 32:32 40:40 48:48 64:64 128:128 0:png", com.dbdesk.ui.TestAccess.icon());
         check("tab drag right", "bc*ade", com.dbdesk.ui.TestAccess.tabDrag(0, 0.3, 2.9, 0));
         check("tab drag left", "a*ebcd", com.dbdesk.ui.TestAccess.tabDrag(4, 4.3, 1.1, 0));
         check("tab drag to end", "acde*b", com.dbdesk.ui.TestAccess.tabDrag(1, 1.3, 4.9, 0));

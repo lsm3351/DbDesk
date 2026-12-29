@@ -70,7 +70,7 @@ public class Build {
         if (mode.equals("run")) {
             new ProcessBuilder(javaExe(javaHome, "java"), "-jar", jar.toString()).directory(out.toFile()).inheritIO().start();
         } else if (mode.equals("exe")) {
-            packageExe(javaHome, out);
+            packageExe(javaHome, classes, out);
         }
     }
 
@@ -145,7 +145,7 @@ public class Build {
         }
     }
 
-    static void packageExe(Path javaHome, Path appDir) throws Exception {
+    static void packageExe(Path javaHome, Path classes, Path appDir) throws Exception {
         String jpackage = javaExe(javaHome, "jpackage");
         if (!new File(jpackage).exists()) fail("jpackage not found. JDK 14 or newer is required for the exe.");
         Path target = root.resolve("target");
@@ -166,10 +166,13 @@ public class Build {
         log("jlink: building runtime ...");
         exec(javaExe(javaHome, "jlink"), "--add-modules", String.join(",", mods), "--include-locales=en,ko",
                 "--strip-debug", "--no-header-files", "--no-man-pages", "--compress=zip-6", "--output", runtime.toString());
+        // the icon is drawn by the program itself, so there is no image file to carry around
+        Path icon = target.resolve("DbDesk.ico");
+        exec(javaExe(javaHome, "java"), "-Djava.awt.headless=true", "-cp", classes.toString(), "com.dbdesk.ui.AppIcon", icon.toString());
         log("jpackage: creating app image ...");
         exec(jpackage, "--type", "app-image", "--name", "DbDesk", "--app-version", "1.0.0", "--vendor", "DbDesk",
                 "--input", appDir.toString(), "--main-jar", "db-desk.jar", "--main-class", "com.dbdesk.Main",
-                "--runtime-image", runtime.toString(), "--dest", dist.toString());
+                "--icon", icon.toString(), "--runtime-image", runtime.toString(), "--dest", dist.toString());
         log("OK : " + dist.resolve("DbDesk").resolve("DbDesk.exe"));
         log("Copy the whole dist\\DbDesk folder. JDBC drivers are in DbDesk\\app\\drivers.");
     }

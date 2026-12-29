@@ -60,6 +60,7 @@ public class MainFrame extends JFrame {
 
     public MainFrame() {
         super("DbDesk");
+        setIconImages(AppIcon.images());
         setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
         conns = new ArrayList<>(ConnectionStore.load());
         folders = new ArrayList<>(ConnectionStore.loadFolders(conns));
