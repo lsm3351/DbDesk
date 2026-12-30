@@ -82,6 +82,27 @@ public final class SqlComments {
         return sb.toString().trim();
     }
 
+    /** {@link #executable} 로 만든 SQL 의 위치 pos 가 원래 SQL 의 어디인지. */
+    public static int toOriginal(String sql, DbType t, int pos) {
+        if (executable(sql, t).length() == sql.length()) return pos;
+        int i = 0;
+        int n = sql.length();
+        boolean started = false; // 맨 앞의 빈칸은 보낼 때 잘린다
+        while (i < n) {
+            SqlLexer.Kind k = SqlLexer.kindAt(sql, i, t);
+            int e = k == null ? i + 1 : Math.max(SqlLexer.skip(sql, i, t), i + 1);
+            if (k == SqlLexer.Kind.LINE_COMMENT && sql.charAt(i) == '#' || !started && Character.isWhitespace(sql.charAt(i))) {
+                i = e;
+                continue;
+            }
+            started = true;
+            if (pos < e - i) return i + pos;
+            pos -= e - i;
+            i = e;
+        }
+        return n;
+    }
+
     /** 앞쪽 주석을 모두 뗀 SQL (EXPLAIN 앞에 붙일 때 등). */
     public static String stripLeading(String sql, DbType t) {
         int i = 0;

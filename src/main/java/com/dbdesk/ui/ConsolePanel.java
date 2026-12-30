@@ -9,6 +9,7 @@ import com.dbdesk.core.DbType;
 import com.dbdesk.core.DriverRegistry;
 import com.dbdesk.core.History;
 import com.dbdesk.core.MetaService;
+import com.dbdesk.core.NameLookup;
 import com.dbdesk.core.ResultData;
 import com.dbdesk.core.RowLimit;
 import com.dbdesk.core.Settings;
@@ -18,7 +19,9 @@ import com.dbdesk.core.Stopper;
 import com.dbdesk.core.TableInfo;
 import org.fife.ui.autocomplete.AutoCompletion;
 import com.dbdesk.core.SqlFormatter;
+import com.dbdesk.core.SqlChecker;
 import com.dbdesk.core.SqlComments;
+import com.dbdesk.core.SqlErrors;
 import org.fife.ui.rsyntaxtextarea.RSyntaxTextAreaEditorKit;
 import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
 import org.fife.ui.rtextarea.RTextScrollPane;
@@ -125,6 +128,11 @@ public class ConsolePanel extends JPanel {
     private final JLabel prodLabel = new JLabel(" 운영 DB ");
 
     final SqlEditor editor = new SqlEditor(20, 80);
+    private SqlMarks marks;
+    /** 검사할 때 쓸 이름 찾기. 접속을 바꾸면 새로 만든다. */
+    private NameLookup names;
+    /** 스키마를 바꾸는 문장을 직접 실행해, 지금 어느 스키마인지 확신할 수 없는지. */
+    private volatile boolean schemaUnsure;
     private final JTabbedPane bottom = new JTabbedPane();
     private final JTextPane log = new JTextPane();
     /** DB 작업 스레드. 강제 중단하면 막힌 스레드를 버리고 새로 만든다. */
@@ -208,6 +216,22 @@ public class ConsolePanel extends JPanel {
             public void removeUpdate(DocumentEvent e) { markDirty(); }
             public void changedUpdate(DocumentEvent e) { }
         });
+        marks = new SqlMarks(editor, new SqlMarks.Source() {
+            @Override
+            public DbType type() {
+                return ConsolePanel.this.info.type;
+            }
+
+            @Override
+            public java.util.function.Function<Boolean, SqlChecker.Names> names() {
+                if (ConsolePanel.this.info.needsPasswordPrompt()) return ask -> null;
+                NameLookup l = names;
+                String s = currentSchema();
+                boolean unsure = schemaUnsure;
+                return ask -> l.view(s, unsure, ask);
+            }
+        });
+        names = lookup();
 
         SqlCompletionProvider provider = new SqlCompletionProvider(this);
         AutoCompletion ac = new AutoCompletion(provider);
@@ -358,6 +382,10 @@ public class ConsolePanel extends JPanel {
         log(Keymap.display(Keymap.RUN) + " 현재 문장 실행 · " + Keymap.display(Keymap.RUN_SCRIPT) + " 전체 실행 · "
                 + Keymap.display(Keymap.COMPLETE) + " 자동완성 · Alt+드래그 열 편집 · 단축키 변경: 설정", Ui.gray());
         loadSchemas();
+    }
+
+    private NameLookup lookup() {
+        return new NameLookup(meta, Ui.BG, () -> SwingUtilities.invokeLater(marks::loaded), () -> !loading.isEmpty());
     }
 
     /** 단축키를 (다시) 건다. 설정에서 단축키를 바꾸면 다시 불린다. */
@@ -803,6 +831,9 @@ public class ConsolePanel extends JPanel {
         info = ci;
         meta = frame.meta(ci);
         schema = null;
+        schemaUnsure = false;
+        names = lookup();
+        marks.forget();
         autoCommit = ci.autoCommit;
         autoCommitBox.setSelected(autoCommit);
         txPending = false;
@@ -846,6 +877,7 @@ public class ConsolePanel extends JPanel {
         }, r -> {
             @SuppressWarnings("unchecked") List<String> list = (List<String>) r[0];
             fillSchemaBox(list, (String) r[1]);
+            marks.refresh(); // 이제 테이블 이름을 확인할 수 있다
         }, err -> log("스키마 목록을 읽지 못했습니다: " + Ui.message(err), Ui.danger()));
     }
 
@@ -884,6 +916,8 @@ public class ConsolePanel extends JPanel {
                 if (c != null && !c.isClosed()) info.type.applySchema(c, s);
                 schema = s;
                 session++;
+                schemaUnsure = false;
+                SwingUtilities.invokeLater(marks::forget);
                 log("스키마 변경: " + s, null);
             } catch (SQLException e) {
                 log("스키마 변경 실패: " + Ui.message(e), Ui.danger());
@@ -1079,6 +1113,7 @@ public class ConsolePanel extends JPanel {
         if (!Ui.ensurePassword(this, info)) return;
         if (firstPassword) loadSchemas();
         closeResults();
+        marks.clearErrors();
         boolean readOnly = true;
         for (SqlSplitter.Stmt s : stmts) readOnly &= DbType.isReadOnlySql(s.sql);
         Run r = begin(readOnly);
@@ -1361,6 +1396,8 @@ public class ConsolePanel extends JPanel {
                         session++;
                         sessionTouched = true;
                     }
+                    if (CHANGES_SCHEMA.matcher(SqlComments.stripLeading(s.sql, info.type)).find()) schemaUnsure = true;
+                    succeeded(s.sql, w);
                 }
                 done[0]++;
             } catch (SQLException e) {
@@ -1371,8 +1408,9 @@ public class ConsolePanel extends JPanel {
                 } else {
                     status = "오류";
                     log(r, "  오류: " + Ui.message(e), Ui.danger());
+                    int[] at = lost ? null : SqlErrors.locate(info.type, s.sql, e);
                     if (s.start >= 0) SwingUtilities.invokeLater(() -> {
-                        if (!r.dead) editor.select(s.start, s.end);
+                        if (!r.dead) showError(s, at, Ui.message(e));
                     });
                 }
                 if (lost && !r.dead) {
@@ -1396,6 +1434,43 @@ public class ConsolePanel extends JPanel {
             if (error[0]) break;
         }
         if (r.cancel) log(r, "취소되었습니다.", Ui.warn());
+    }
+
+    private static final java.util.regex.Pattern CHANGES_SCHEMA = java.util.regex.Pattern.compile(
+            "^(USE\\b|RESET\\b|SET\\b.*(SEARCH_PATH|SCHEMA)|ALTER\\s+SESSION\\b.*CURRENT_SCHEMA)",
+            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
+
+    /** 실행에 성공한 문장은 맞는 SQL 이다. 테이블을 만들거나 고쳤으면 이름을 다시 확인하게 한다. */
+    private void succeeded(String sql, String firstWord) {
+        NameLookup l = names;
+        List<String> made = SqlChecker.createdNames(sql, info.type);
+        if (!made.isEmpty()) l.made(made);
+        if (firstWord.equals("CREATE") || firstWord.equals("ALTER") || firstWord.equals("DROP") || firstWord.equals("RENAME")) l.changed();
+        SwingUtilities.invokeLater(() -> marks.succeeded(sql));
+    }
+
+    /** 오류가 난 자리에 빨간 밑줄을 긋고 커서를 옮긴다. 자리를 모르면 문장 전체를 선택한다. */
+    private void showError(SqlSplitter.Stmt s, int[] at, String message) {
+        marks.failed(s.sql);
+        String text = editor.getText();
+        if (!text.startsWith(s.sql, s.start)) return; // 실행하는 동안 고침
+        if (at == null) {
+            editor.select(s.start, s.end);
+            return;
+        }
+        int p = s.start + at[0];
+        int line = 1;
+        int col = 1;
+        for (int i = 0; i < p; i++) {
+            if (text.charAt(i) == '\n') {
+                line++;
+                col = 1;
+            } else {
+                col++;
+            }
+        }
+        log("  오류 위치: " + line + "번째 줄 " + col + "번째 글자, " + oneLine(text.substring(p, s.start + at[1])), Ui.danger());
+        marks.error(p, s.start + at[1], message, s.start, s.end);
     }
 
     private void finish(Run r, List<ResultPanel> created, boolean error, int done) {
@@ -1487,6 +1562,7 @@ public class ConsolePanel extends JPanel {
             conn = c;
             if (sessionTouched) session++;
             sessionTouched = false;
+            schemaUnsure = false;
         }
         r.phase = "실행 중";
         log(r, "접속됨 (" + product + (s == null ? "" : ", 스키마 " + s) + ")", null);
@@ -1834,6 +1910,7 @@ public class ConsolePanel extends JPanel {
     void close() {
         Keymap.removeListener(keymapListener);
         autosave.stop();
+        marks.close();
         saveFile();
         runTimer.stop();
         // 해제하지 않으면 메인 창이 자동완성을 통해 이 콘솔과 조회 결과를 계속 붙들고 있다
@@ -2006,6 +2083,8 @@ public class ConsolePanel extends JPanel {
 
     void applySettings() {
         Themes.styleEditor(editor);
+        marks.recolor();
+        marks.refresh();
         log.setFont(Themes.editorFont().deriveFont((float) Math.max(11, Settings.editorFontSize - 1)));
         for (ResultPanel rp : results) rp.commentsReady(); // 헤더 회색 다시 계산
         updateButtons();

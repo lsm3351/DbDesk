@@ -21,6 +21,8 @@ public final class Settings {
     public static boolean blankLineDelimiter = true;
     /** WHERE 없는 UPDATE/DELETE 실행 전 확인. */
     public static boolean confirmNoWhere = true;
+    /** 입력 중에 SQL 을 검사해 틀린 곳에 빨간 밑줄을 긋는다. */
+    public static boolean sqlCheck = true;
     public static String windowBounds = "";
     public static int treeWidth = 300;
     /** Files 패널에 붙인 폴더들. */
@@ -54,6 +56,7 @@ public final class Settings {
         pageSize = Math.max(50, parse(p.getProperty("pageSize"), 500));
         blankLineDelimiter = Boolean.parseBoolean(p.getProperty("blankLineDelimiter", "true"));
         confirmNoWhere = Boolean.parseBoolean(p.getProperty("confirmNoWhere", "true"));
+        sqlCheck = Boolean.parseBoolean(p.getProperty("sqlCheck", "true"));
         windowBounds = p.getProperty("windowBounds", "");
         treeWidth = parse(p.getProperty("treeWidth"), 300);
         filesSplit = parse(p.getProperty("filesSplit"), -1);
@@ -75,6 +78,7 @@ public final class Settings {
         p.setProperty("pageSize", String.valueOf(pageSize));
         p.setProperty("blankLineDelimiter", String.valueOf(blankLineDelimiter));
         p.setProperty("confirmNoWhere", String.valueOf(confirmNoWhere));
+        p.setProperty("sqlCheck", String.valueOf(sqlCheck));
         p.setProperty("windowBounds", windowBounds);
         p.setProperty("treeWidth", String.valueOf(treeWidth));
         p.setProperty("filesSplit", String.valueOf(filesSplit));

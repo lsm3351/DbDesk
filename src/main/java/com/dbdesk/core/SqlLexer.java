@@ -53,7 +53,7 @@ final class SqlLexer {
                 return e < 0 ? len : e + 2;
             }
             case QUOTED_IDENT:
-                return closeQuote(s, i + 1, c, false);
+                return closeQuote(s, i + 1, c, c == '"' && t == DbType.MARIADB); // MariaDB 의 "..." 는 문자열이라 \" 를 쓸 수 있다
             default:
                 break;
         }

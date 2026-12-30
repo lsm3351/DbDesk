@@ -47,11 +47,32 @@ public class SqlEditor extends RSyntaxTextArea {
     private Map<Integer, int[]> ragged;
     private Object blockTag;
     private Runnable modeListener = () -> { };
+    private SqlMarks marks;
 
     public SqlEditor(int rows, int cols) {
         super(rows, cols);
         enableEvents(java.awt.AWTEvent.MOUSE_EVENT_MASK | java.awt.AWTEvent.MOUSE_MOTION_EVENT_MASK
                 | java.awt.AWTEvent.KEY_EVENT_MASK | java.awt.AWTEvent.INPUT_METHOD_EVENT_MASK);
+    }
+
+    void setMarks(SqlMarks m) {
+        marks = m;
+    }
+
+    /** 빨간 밑줄 위에 마우스를 올리면 무엇이 틀렸는지 보여 준다. */
+    @Override
+    public String getToolTipText(MouseEvent e) {
+        String msg = null;
+        try {
+            int p = marks == null ? -1 : viewToModel2D(e.getPoint());
+            Rectangle2D r = p < 0 ? null : modelToView2D(p);
+            if (r != null && Math.abs(e.getX() - r.getX()) <= charWidth() * 2) msg = marks.messageAt(p); // 줄 끝 오른쪽 빈 곳은 빼고
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
+        if (msg == null) return super.getToolTipText(e);
+        String s = msg.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>");
+        return msg.length() > 90 ? "<html><div width='520'>" + s + "</div></html>" : "<html>" + s + "</html>";
     }
 
     // ------------------------------------------------------------------ 상태

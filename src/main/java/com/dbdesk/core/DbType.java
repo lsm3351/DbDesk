@@ -213,6 +213,22 @@ public enum DbType {
         }
     }
 
+    /** 객체가 있는지. 파라미터: 이름, 같은 이름, (anywhere 가 아니면) 스키마. qualified: SQL 에 스키마를 적었는지. */
+    String objectExistsSql(boolean qualified, boolean anywhere) {
+        boolean any = anywhere && !qualified;
+        switch (this) {
+            case ORACLE:
+                return "SELECT COUNT(*) FROM all_objects WHERE object_name IN (?, UPPER(?))" + (any ? "" : qualified ? " AND owner = ?" : " AND owner IN (?, 'PUBLIC')");
+            case POSTGRESQL:
+                return "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname IN (?, LOWER(?))"
+                        + (any ? "" : qualified ? " AND n.nspname = ?" : " AND (n.nspname IN (?, 'public', 'pg_catalog') OR n.nspname LIKE 'pg\\_temp%')");
+            case MARIADB:
+                return "SELECT COUNT(*) FROM information_schema.tables WHERE table_name IN (?, ?)" + (any ? "" : " AND table_schema = ?");
+            default:
+                return "SELECT COUNT(*) FROM information_schema.tables WHERE UPPER(table_name) IN (?, UPPER(?))" + (any ? "" : " AND UPPER(table_schema) = UPPER(?)");
+        }
+    }
+
     /** 조회 성격의 문장인지 (운영 DB 확인, 트랜잭션 표시에 사용). */
     public static boolean isReadOnlySql(String sql) {
         String w = SqlTables.firstWord(sql);

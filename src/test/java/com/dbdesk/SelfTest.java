@@ -30,6 +30,7 @@ public class SelfTest {
         tables();
         rowLimit();
         oracleBlob();
+        CheckerTest.run();
         store();
         formatter();
         folders();

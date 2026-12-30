@@ -39,6 +39,8 @@ public class SettingsDialog extends JDialog {
         JCheckBox blank = new JCheckBox("빈 줄을 문장 구분으로 사용 (Toad/Orange 방식)", Settings.blankLineDelimiter);
         JCheckBox noWhere = new JCheckBox("WHERE 없는 UPDATE/DELETE 실행 전에 확인", Settings.confirmNoWhere);
 
+        JCheckBox check = new JCheckBox("입력 중 SQL 오류 표시 (빨간 밑줄)", Settings.sqlCheck);
+
         JPanel form = new JPanel(new GridBagLayout());
         form.setBorder(BorderFactory.createEmptyBorder(12, 14, 6, 14));
         int r = 0;
@@ -49,6 +51,7 @@ public class SettingsDialog extends JDialog {
         row(form, r++, "한 번에 가져올 행", page);
         row(form, r++, "", blank);
         row(form, r++, "", noWhere);
+        row(form, r++, "", check);
 
         JButton ok = new JButton("확인");
         JButton cancel = new JButton("취소");
@@ -65,6 +68,7 @@ public class SettingsDialog extends JDialog {
             Settings.pageSize = (Integer) page.getValue();
             Settings.blankLineDelimiter = blank.isSelected();
             Settings.confirmNoWhere = noWhere.isSelected();
+            Settings.sqlCheck = check.isSelected();
             Settings.save();
             dispose();
             frame.applySettings(themeChanged);

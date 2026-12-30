@@ -43,6 +43,8 @@ public class MetaService {
     private final Map<String, List<TableInfo>> tables = new ConcurrentHashMap<>();
     private final Map<String, List<ColumnInfo>> columns = new ConcurrentHashMap<>();
     private final Map<String, Map<String, String>> comments = new ConcurrentHashMap<>();
+    /** 컬럼 목록을 읽은 시각. */
+    private final Map<String, Long> columnsAt = new ConcurrentHashMap<>();
 
     public MetaService(ConnectionInfo info) {
         this.info = info;
@@ -215,8 +217,42 @@ public class MetaService {
             String[] syn = resolveSynonym(schema, table);
             if (syn != null) list = readColumns(syn[0], syn[1]);
         }
-        if (ep == epoch) columns.put(key, list);
+        if (ep == epoch) {
+            columns.put(key, list);
+            columnsAt.put(key, System.currentTimeMillis() + 1); // 읽기 시작하기 전에 물은 것보다 뒤로
+        }
         return list;
+    }
+
+    /** 컬럼 목록을 읽은 시각 (읽은 적 없으면 0). */
+    public long columnsReadAt(String schema, String table) {
+        Long at = columnsAt.get(schema + "\u0000" + table);
+        return at == null ? 0 : at;
+    }
+
+    /** 컬럼 목록을 다시 읽는다. */
+    public synchronized List<ColumnInfo> reloadColumns(String schema, String table) throws SQLException {
+        columns.remove(schema + "\u0000" + table);
+        comments.remove(schema + "\u0000" + table);
+        return loadColumns(schema, table);
+    }
+
+    /**
+     * 이런 이름의 테이블/뷰(Oracle 은 시노님, 함수, 패키지 등 모든 객체)가 DB 에 있는지. 한 행만 묻는 가벼운 조회.
+     * schema 가 null 이면 current 에서 바로 부를 수 있는 것, anywhere 면 스키마를 가리지 않는다.
+     */
+    public boolean objectExists(String schema, String current, String name, boolean anywhere) throws SQLException {
+        String sql = info.type.objectExistsSql(schema != null, anywhere);
+        return with(c -> {
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                ps.setString(1, name);
+                ps.setString(2, name);
+                if (schema != null || !anywhere) ps.setString(3, schema != null ? schema : current);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() && rs.getInt(1) > 0;
+                }
+            }
+        });
     }
 
     private List<ColumnInfo> readColumns(String schema, String table) throws SQLException {
@@ -474,6 +510,7 @@ public class MetaService {
         schemas = null;
         tables.clear();
         columns.clear();
+        columnsAt.clear();
         comments.clear();
     }
 

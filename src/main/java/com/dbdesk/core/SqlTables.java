@@ -48,11 +48,14 @@ public final class SqlTables {
         final TK kind;
         final String text;
         final int pos;
+        /** 마지막 글자 다음 위치. */
+        final int end;
 
-        Tok(TK kind, String text, int pos) {
+        Tok(TK kind, String text, int pos, int end) {
             this.kind = kind;
             this.text = text;
             this.pos = pos;
+            this.end = end;
         }
 
         boolean sym(char c) {
@@ -87,9 +90,9 @@ public final class SqlTables {
                 if (k == SqlLexer.Kind.QUOTED_IDENT) {
                     String inner = sql.substring(i + 1, Math.max(i + 1, e - 1));
                     char q = c;
-                    out.add(new Tok(TK.QUOTED, inner.replace("" + q + q, "" + q), i));
+                    out.add(new Tok(TK.QUOTED, inner.replace("" + q + q, "" + q), i, e));
                 } else if (k == SqlLexer.Kind.STRING) {
-                    out.add(new Tok(TK.OTHER, "'", i));
+                    out.add(new Tok(TK.OTHER, "'", i, e));
                 }
                 i = e;
                 continue;
@@ -97,11 +100,11 @@ public final class SqlTables {
             if (SqlLexer.identChar(c)) {
                 int j = i + 1;
                 while (j < n && SqlLexer.identChar(sql.charAt(j))) j++;
-                out.add(new Tok(TK.WORD, sql.substring(i, j), i));
+                out.add(new Tok(TK.WORD, sql.substring(i, j), i, j));
                 i = j;
                 continue;
             }
-            out.add(new Tok(c == '.' || c == ',' || c == '(' || c == ')' ? TK.SYMBOL : TK.OTHER, String.valueOf(c), i));
+            out.add(new Tok(c == '.' || c == ',' || c == '(' || c == ')' ? TK.SYMBOL : TK.OTHER, String.valueOf(c), i, i + 1));
             i++;
         }
         return out;
