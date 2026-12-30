@@ -8,6 +8,7 @@ import com.dbdesk.core.DbType;
 import com.dbdesk.core.DriverRegistry;
 import com.dbdesk.core.MetaService;
 import com.dbdesk.core.ResultData;
+import com.dbdesk.core.RowLimit;
 import com.dbdesk.core.SqlSplitter;
 import com.dbdesk.core.SqlTables;
 import com.dbdesk.core.TableInfo;
@@ -27,10 +28,13 @@ public class SelfTest {
     public static void main(String[] args) throws Exception {
         splitter();
         tables();
+        rowLimit();
+        oracleBlob();
         store();
         formatter();
         folders();
         objectInfo();
+        savePath();
         sqlComments();
         columnEdit();
         json();
@@ -163,6 +167,25 @@ public class SelfTest {
         check("match exact", "0", com.dbdesk.ui.TestAccess.match("MENU", "menu"));
     }
 
+    static void savePath() {
+        if (java.io.File.separatorChar != '\\') return;
+        check("csv full path", "D:\\out\\a.csv", com.dbdesk.ui.TestAccess.savePath(" D:\\out\\a.csv ", false));
+        check("csv quoted", "D:\\내 문서\\a.csv", com.dbdesk.ui.TestAccess.savePath("\"D:\\내 문서\\a.csv\"", false));
+        check("csv name only", "C:\\data\\사원.csv", com.dbdesk.ui.TestAccess.savePath("사원", false));
+        check("csv dotted name", "C:\\data\\v1.2 목록.csv", com.dbdesk.ui.TestAccess.savePath("v1.2 목록", false));
+        check("csv other ext", "D:\\out\\a.txt", com.dbdesk.ui.TestAccess.savePath("D:/out/a.txt", false));
+        check("csv folder slash", "D:\\out\\부서.csv", com.dbdesk.ui.TestAccess.savePath("D:\\out\\", false));
+        check("csv folder", "D:\\out.d\\부서.csv", com.dbdesk.ui.TestAccess.savePath("D:\\out.d", true));
+        check("csv drive", "D:\\부서.csv", com.dbdesk.ui.TestAccess.savePath("D:\\", true));
+        check("csv unc", "\\\\srv\\share\\부서.csv", com.dbdesk.ui.TestAccess.savePath("\\\\srv\\share", true));
+        check("csv env", System.getenv("SystemRoot") + "\\a.csv", com.dbdesk.ui.TestAccess.savePath("%SystemRoot%\\a.csv", false));
+        check("csv percent", "C:\\data\\10% 20%.csv", com.dbdesk.ui.TestAccess.savePath("10% 20%", false));
+        check("csv bad char", "!", com.dbdesk.ui.TestAccess.savePath("D:\\out\\a?.csv", false));
+        check("csv empty", "!", com.dbdesk.ui.TestAccess.savePath("  ", false));
+        check("csv drive only", "!", com.dbdesk.ui.TestAccess.savePath("D:a.csv", false));
+        check("csv safe name", "부서_ 목록_", com.dbdesk.ui.TestAccess.safeName("부서: 목록?"));
+    }
+
     static void folders() {
         java.util.List<String> fs = new java.util.ArrayList<>();
         com.dbdesk.core.Folders.addWithParents(fs, " 운영 / 결제 ");
@@ -260,6 +283,112 @@ public class SelfTest {
         check("quote keyword", "`order`", DbType.MARIADB.quote("order"));
     }
 
+    static void rowLimit() throws Exception {
+        // 일부만 받고 다시 실행해도 되는 조회만 행 수를 제한한다
+        String[] plain = {"select * from a", "-- 설명\n(select 1) union all (select 2)", "with x as (select 1) select * from x",
+                "select 'for update' as \"delete\" from a /* into */", "select fn_name(id) from a order by 1"};
+        for (String s : plain) check("plain " + s, true, SqlTables.isPlainQuery(s, DbType.POSTGRESQL));
+        String[] other = {"select * from a for update", "select * from a lock in share mode", "select * into b from a", "insert into a values (1) returning id",
+                "with d as (delete from a returning *) select * from d", "call p()", "show tables", "explain select 1", "select nextval('s') from a", "update a set b = 1", ""};
+        for (String s : other) check("not plain " + s, false, SqlTables.isPlainQuery(s, DbType.POSTGRESQL));
+        check("own limit", "true true true", SqlTables.hasOwnLimit("select * from a limit 10", DbType.MARIADB) + " "
+                + SqlTables.hasOwnLimit("(select * from a limit 10)", DbType.MARIADB) + " "
+                + SqlTables.hasOwnLimit("select * from a order by 1 fetch first 5 rows only", DbType.MARIADB));
+        check("inner limit", "false false", SqlTables.hasOwnLimit("select * from (select * from a limit 10) x", DbType.MARIADB) + " "
+                + SqlTables.hasOwnLimit("select `limit`, 'limit 5' from a # limit 5", DbType.MARIADB));
+        check("limit grows", "500 5000 50000 7000 100000 100000 0", RowLimit.next(DbType.MARIADB, 0, 500) + " " + RowLimit.next(DbType.MARIADB, 500, 500) + " "
+                + RowLimit.next(DbType.POSTGRESQL, 5000, 500) + " " + RowLimit.next(DbType.POSTGRESQL, 500, 6500) + " " + RowLimit.next(DbType.POSTGRESQL, 50000, 500)
+                + " " + RowLimit.next(DbType.POSTGRESQL, 500, Integer.MAX_VALUE) + " " + RowLimit.next(DbType.MARIADB, 500, Integer.MAX_VALUE));
+    }
+
+    /** 큰 Oracle BLOB 은 앞부분만 받고, 그 값으로 원래 데이터를 지우는 SQL 을 만들지 않는다. */
+    static void oracleBlob() throws Exception {
+        List<String> calls = new java.util.ArrayList<>();
+        Object small = blob(new byte[]{1, 2, (byte) 0xAB}, calls);
+        Object big = blob(new byte[3_000_000], calls);
+        check("blob small", "0x0102AB", small.toString());
+        check("blob big", "0x" + "00".repeat(32) + "… (3000000 bytes)", big.toString());
+        check("blob empty", "0x", blob(new byte[0], calls).toString());
+        check("blob null", null, blob(null, calls));
+        check("blob reads", "[length, getBytes 3, length, getBytes 32, length]", calls.toString());
+        check("blob small literal", "HEXTORAW('0102AB')", com.dbdesk.core.Values.literal(small, DbType.ORACLE));
+        check("blob big literal", "NULL /* BLOB 3000000 bytes 생략 */", com.dbdesk.core.Values.literal(big, DbType.ORACLE));
+
+        List<ColumnInfo> tc = java.util.Arrays.asList(new ColumnInfo("ID", "NUMBER", 0, 0, false, true, ""),
+                new ColumnInfo("NM", "VARCHAR2", 10, 0, true, false, ""), new ColumnInfo("DOC", "BLOB", 0, 0, true, false, ""));
+        List<ResultData.Col> cols = new java.util.ArrayList<>();
+        for (ColumnInfo c : tc) {
+            ResultData.Col col = new ResultData.Col();
+            col.label = col.name = c.name;
+            col.sqlType = c.name.equals("DOC") ? java.sql.Types.BLOB : java.sql.Types.VARCHAR;
+            cols.add(col);
+        }
+        List<Integer> all = java.util.Arrays.asList(0, 1, 2);
+        com.dbdesk.core.UpdateSql.Result r = com.dbdesk.core.UpdateSql.build(DbType.ORACLE, "T", tc, cols, all, null,
+                java.util.Arrays.asList(new Object[]{1, "가", small}, new Object[]{2, "나", big}));
+        check("blob update", "-- 주의: 큰 BLOB 값 1개는 SQL 로 옮길 수 없어 SET 에서 뺐습니다.\n"
+                + "UPDATE T\nSET NM = '가'\n  , DOC = HEXTORAW('0102AB')\nWHERE ID = 1;\n\nUPDATE T\nSET NM = '나'\nWHERE ID = 2;\n", r.sql);
+        check("blob only update", "/큰 BLOB 값은 UPDATE 문으로 만들 수 없습니다.", joined(com.dbdesk.core.UpdateSql.build(DbType.ORACLE, "T", tc, cols, all,
+                Collections.singleton(2), Collections.singletonList(new Object[]{2, "나", big}))));
+    }
+
+    private static String joined(com.dbdesk.core.UpdateSql.Result r) {
+        return r.sql + "/" + r.note;
+    }
+
+    /** 드라이버 대신 BLOB 하나를 돌려주는 ResultSet 으로 값을 읽는다. calls 에는 BLOB 에 한 일이 남는다. */
+    private static Object blob(byte[] data, List<String> calls) throws Exception {
+        java.lang.reflect.InvocationHandler b = (p, m, a) -> {
+            calls.add(m.getName() + (a == null ? "" : " " + a[1]));
+            return m.getName().equals("length") ? (Object) (long) data.length : java.util.Arrays.copyOf(data, (int) a[1]);
+        };
+        ClassLoader cl = SelfTest.class.getClassLoader();
+        Object blob = data == null ? null : java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[]{java.sql.Blob.class}, b);
+        ResultSet rs = (ResultSet) java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[]{ResultSet.class}, (p, m, a) -> {
+            if (m.getName().equals("getBlob")) return blob;
+            throw new IllegalStateException(m.getName()); // getBytes 로 통째로 받으면 실패
+        });
+        return com.dbdesk.core.Values.read(rs, 1, java.sql.Types.BLOB, DbType.ORACLE);
+    }
+
+    /** 제한을 걸어 조회하고, 더 가져올 때 다시 실행해서 바꿔 넣기. */
+    static void h2Paging(Connection c) throws Exception {
+        try (Statement s = c.createStatement()) {
+            s.execute("create table seq as select x as id from system_range(1, 25)");
+        }
+        String sql = "select id from seq order by id";
+        check("limit off for writes", "0 10", RowLimit.first(c, DbType.H2, "select id from seq for update", 10) + " " + RowLimit.first(c, DbType.H2, sql, 10));
+        ResultData d = page(c, sql, 10, 10);
+        check("limited page", "10 true false true", d.rows.size() + " " + d.hasMore + " " + d.cursorOpen() + " " + d.canFetchMore());
+        ResultData t = page(c, sql, 20, 100);
+        check("requery keeps cursor", "20 true true", t.rows.size() + " " + t.hasMore + " " + t.cursorOpen());
+        check("requery same", "true true", t.sameColumns(d) + " " + t.startsWith(d.rows));
+        d.adopt(t);
+        check("adopted", "20 true false", d.rows.size() + " " + d.cursorOpen() + " " + t.cursorOpen());
+        check("rest from cursor", "5 25 false false", d.fetch(10, () -> false, null) + " " + d.rows.size() + " " + d.hasMore + " " + d.canFetchMore());
+        check("order changed", "false", String.valueOf(page(c, sql + " desc", 25, 100).startsWith(d.rows)));
+        ResultData x = page(c, sql, 10, 0); // 서버가 제한을 따르지 않은 것처럼
+        x.closeCursor();
+        check("not limited", "true false", x.hasMore + " " + x.canFetchMore());
+        ResultData e = new ResultData(sql, DbType.H2);
+        e.limit(10, true);
+        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) { // 제한을 걸었다고 했지만 25행이 온다
+            e.read(rs, 10);
+            check("limit ignored", "11 true true", e.rows.size() + " " + e.hasMore + " " + e.cursorOpen());
+            check("limit ignored rest", "14 false", e.fetch(100, () -> false, null) + " " + e.hasMore);
+        }
+    }
+
+    private static ResultData page(Connection c, String sql, int n, int limit) throws Exception {
+        Statement s = c.createStatement();
+        ResultData d = new ResultData(sql, DbType.H2);
+        d.keep(s);
+        d.limit(limit, limit > 0);
+        RowLimit.execute(s, DbType.H2, sql, limit);
+        d.read(s.getResultSet(), n);
+        return d;
+    }
+
     static void store() throws Exception {
         ConnectionInfo c = new ConnectionInfo();
         c.name = "테스트";
@@ -353,6 +482,7 @@ public class SelfTest {
             String ddl = meta.ddl(tl.get(0));
             check("h2 ddl create", true, ddl.contains("CREATE TABLE PUBLIC.EMP"));
             check("h2 ddl comment", true, ddl.contains("COMMENT ON COLUMN PUBLIC.EMP.ENAME IS '사원명';"));
+            h2Paging(c);
             meta.close();
         }
     }

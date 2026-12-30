@@ -30,6 +30,8 @@ public class MetaService {
     private final ConnectionInfo info;
     /** 서버가 이 시간 동안 아무 응답이 없으면 끊는다. */
     private static final int NET_TIMEOUT_MS = 120_000;
+    /** 목록을 한 번에 받아 올 행 수. 정하지 않으면 Oracle 은 10행마다 서버에 다녀온다. */
+    private static final int FETCH = 1000;
 
     private volatile Connection conn;
     private long lastUse;
@@ -143,9 +145,12 @@ public class MetaService {
         List<String> list = with(c -> {
             SQLException last = null;
             for (String sql : info.type.schemasSql()) {
-                try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+                try (Statement st = c.createStatement()) {
+                    st.setFetchSize(FETCH);
                     List<String> out = new ArrayList<>();
-                    while (rs.next()) out.add(rs.getString(1));
+                    try (ResultSet rs = st.executeQuery(sql)) {
+                        while (rs.next()) out.add(rs.getString(1));
+                    }
                     return out;
                 } catch (SQLException e) {
                     last = e;
@@ -178,7 +183,7 @@ public class MetaService {
         List<TableInfo> list = with(c -> {
             try (PreparedStatement ps = c.prepareStatement(info.type.tablesSql(schema == null))) {
                 if (schema != null) ps.setString(1, schema);
-                ps.setFetchSize(1000);
+                ps.setFetchSize(FETCH);
                 List<TableInfo> out = new ArrayList<>();
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -271,6 +276,7 @@ public class MetaService {
             try (PreparedStatement ps = c.prepareStatement(info.type.columnCommentsSql())) {
                 ps.setString(1, schema);
                 ps.setString(2, table);
+                ps.setFetchSize(FETCH);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         String v = rs.getString(2);

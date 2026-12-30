@@ -1,6 +1,8 @@
 package com.dbdesk.core;
 
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.sql.Blob;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -12,12 +14,24 @@ public final class Values {
     private Values() {
     }
 
-    /** 바이너리 값 표시용. */
+    /** 바이너리 값 표시용. 큰 Oracle BLOB 은 앞부분만 들어 있다. */
     public static final class Binary {
         public final byte[] bytes;
+        /** DB 에 있는 값의 전체 길이. */
+        public final long length;
 
         Binary(byte[] bytes) {
+            this(bytes, bytes.length);
+        }
+
+        Binary(byte[] bytes, long length) {
             this.bytes = bytes;
+            this.length = length;
+        }
+
+        /** 앞부분만 받아서 SQL 로 옮길 수 없는지. */
+        public boolean partial() {
+            return bytes.length < length;
         }
 
         @Override
@@ -25,9 +39,29 @@ public final class Values {
             StringBuilder sb = new StringBuilder("0x");
             int n = Math.min(bytes.length, 32);
             for (int i = 0; i < n; i++) sb.append(String.format("%02X", bytes[i]));
-            if (bytes.length > n) sb.append("… (").append(bytes.length).append(" bytes)");
+            if (length > n) sb.append("… (").append(length).append(" bytes)");
             return sb.toString();
         }
+    }
+
+    /** 이보다 큰 Oracle BLOB 은 앞부분만 받는다. HEXTORAW('...') 로 적을 수 있는 최대 크기 (문자열 4000자). */
+    private static final int BLOB_FULL = 2000;
+    private static final int BLOB_HEAD = 32;
+
+    /** Oracle BLOB: 화면에는 앞 32바이트만 나오므로 파일을 통째로 내려받지 않는다. */
+    private static Binary readBlob(ResultSet rs, int i) throws SQLException {
+        Blob b = rs.getBlob(i);
+        if (b == null) return null;
+        long len = b.length();
+        byte[] head = len == 0 ? new byte[0] : b.getBytes(1, len <= BLOB_FULL ? (int) len : BLOB_HEAD);
+        try {
+            // 함수가 만든 임시 BLOB 만 풀어 준다 (보통 BLOB 에 free 를 부르면 서버와 한 번 더 주고받는다)
+            Method m = Class.forName("oracle.jdbc.OracleBlob", false, b.getClass().getClassLoader()).getMethod("isTemporary");
+            if (Boolean.TRUE.equals(m.invoke(b))) b.free();
+        } catch (ReflectiveOperationException | SQLException | RuntimeException ignored) {
+            // 접속을 끊을 때 풀린다
+        }
+        return new Binary(head == null ? new byte[0] : head, len);
     }
 
     public static Object read(ResultSet rs, int i, int sqlType, DbType db) throws SQLException {
@@ -56,6 +90,8 @@ public final class Values {
                 v = rs.getString(i);
                 break;
             case Types.BLOB:
+                if (db == DbType.ORACLE) return readBlob(rs, i);
+                // 다른 DB 는 행과 함께 값 전체가 이미 와 있다
             case Types.BINARY:
             case Types.VARBINARY:
             case Types.LONGVARBINARY: {
@@ -104,6 +140,11 @@ public final class Values {
         return v.toString();
     }
 
+    /** 앞부분만 받은 큰 BLOB 값인지. */
+    public static boolean partial(Object v) {
+        return v instanceof Binary && ((Binary) v).partial();
+    }
+
     public static boolean isNumber(Object v) {
         return v instanceof Number;
     }
@@ -125,6 +166,7 @@ public final class Values {
             return db == DbType.ORACLE ? "DATE '" + text(v) + "'" : "'" + text(v) + "'";
         }
         if (v instanceof Binary) {
+            if (((Binary) v).partial()) return "NULL /* BLOB " + ((Binary) v).length + " bytes 생략 */";
             StringBuilder sb = new StringBuilder();
             for (byte b : ((Binary) v).bytes) sb.append(String.format("%02X", b));
             if (db == DbType.ORACLE) return "HEXTORAW('" + sb + "')";

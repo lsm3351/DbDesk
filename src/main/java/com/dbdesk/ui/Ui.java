@@ -82,6 +82,7 @@ public final class Ui {
             t = t.getCause();
         }
         String msg = t.getMessage() == null ? t.toString() : t.getMessage().trim();
+        if (t instanceof java.nio.file.AccessDeniedException) msg = "이 위치를 쓸 권한이 없습니다.\n" + msg; // 원래는 경로만 나온다
         if (t instanceof SQLException) {
             SQLException s = (SQLException) t;
             if (s.getSQLState() != null) msg += "\n(SQLState " + s.getSQLState() + (s.getErrorCode() != 0 ? ", 코드 " + s.getErrorCode() : "") + ")";

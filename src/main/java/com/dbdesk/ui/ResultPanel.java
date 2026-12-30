@@ -10,7 +10,6 @@ import com.dbdesk.core.Values;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JComponent;
-import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
@@ -332,13 +331,29 @@ public class ResultPanel extends JPanel {
         updateInfo();
     }
 
+    /** 다시 조회해서 더 가져왔을 때. same: 앞쪽 행이 그대로라 뒤에 더하기만 하면 되는지. */
+    void refilled(ResultData d, boolean same) {
+        data.adopt(d);
+        if (same) {
+            rowsAdded();
+            return;
+        }
+        shown = data.rows.size();
+        model.fireTableDataChanged();
+        rowHeader.refresh();
+        updateInfo();
+    }
+
     void updateInfo() {
         String s = String.format("%,d행", shown) + (data.hasMore ? " (더 있음)" : "") + " · " + data.elapsedMs + " ms";
         if (data.truncated) s += " · 최대 행 제한";
         info.setText(s);
         more.setText("더 가져오기 (+" + com.dbdesk.core.Settings.pageSize + ")");
-        more.setVisible(data.hasMore && data.cursorOpen());
-        all.setVisible(data.hasMore && data.cursorOpen());
+        more.setVisible(data.canFetchMore());
+        all.setVisible(data.canFetchMore());
+        String tip = data.cursorOpen() ? null : "SQL 을 다시 실행해서 가져옵니다 (DB 부하를 줄이려고 처음에는 한 화면만큼만 조회합니다)";
+        more.setToolTipText(tip);
+        all.setToolTipText(tip);
     }
 
     private void applyFilter() {
@@ -537,11 +552,20 @@ public class ResultPanel extends JPanel {
         for (ResultData.Col c : data.cols) names.add(data.db.quote(c.name == null || c.name.isEmpty() ? c.label : c.name));
         String head = "INSERT INTO " + tableName() + " (" + String.join(", ", names) + ") VALUES (";
         StringBuilder sb = new StringBuilder();
+        int bigBlob = 0;
         for (int r : rows) {
             Object[] row = data.rows.get(r);
             List<String> vals = new ArrayList<>();
-            for (Object v : row) vals.add(Values.literal(v, data.db));
+            for (Object v : row) {
+                vals.add(Values.literal(v, data.db));
+                if (Values.partial(v)) bigBlob++;
+            }
             sb.append(head).append(String.join(", ", vals)).append(");\n");
+        }
+        if (bigBlob > 0) {
+            String warn = "큰 BLOB 값 " + bigBlob + "개는 SQL 로 옮길 수 없어 NULL 로 적었습니다.";
+            sb.insert(0, "-- 주의: " + warn + "\n");
+            console.frame.status(warn);
         }
         Ui.copy(sb.toString());
     }
@@ -636,7 +660,9 @@ public class ResultPanel extends JPanel {
             for (int c : cols) {
                 Object v = data.rows.get(r)[c];
                 String n = data.db.quote(data.cols.get(c).label);
-                ands.add(v == null ? n + " IS NULL" : n + " = " + Values.literal(v, data.db));
+                ands.add(v == null ? n + " IS NULL"
+                        : Values.partial(v) ? "DBMS_LOB.GETLENGTH(" + n + ") = " + ((Values.Binary) v).length // 큰 Oracle BLOB
+                        : n + " = " + Values.literal(v, data.db));
             }
             ors.add(String.join(" AND ", ands));
         }
@@ -644,14 +670,7 @@ public class ResultPanel extends JPanel {
     }
 
     File chooseCsv() {
-        JFileChooser fc = new JFileChooser();
-        String base = title.replaceAll("[\\\\/:*?\"<>|]", "_");
-        fc.setSelectedFile(new File(base + ".csv"));
-        if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return null;
-        File f = fc.getSelectedFile();
-        if (!f.getName().contains(".")) f = new File(f.getPath() + ".csv");
-        if (f.exists() && !Ui.confirm(this, "CSV 저장", f.getName() + " 파일이 있습니다. 덮어쓸까요?")) return null;
-        return f;
+        return SavePathDialog.choose(this, "CSV 저장", SavePathDialog.safeName(title) + ".csv");
     }
 
     private void exportLoaded() {
@@ -660,7 +679,7 @@ public class ResultPanel extends JPanel {
         try (Writer w = csvWriter(f)) {
             writeCsvHeader(w, data);
             for (int vr = 0; vr < table.getRowCount(); vr++) writeCsvRow(w, data.rows.get(table.convertRowIndexToModel(vr)));
-            console.frame.status(f.getName() + " 저장 완료 (" + table.getRowCount() + "행)");
+            console.frame.status(f + " 저장 완료 (" + table.getRowCount() + "행)");
         } catch (IOException e) {
             Ui.error(this, "CSV 저장 실패", e);
         }

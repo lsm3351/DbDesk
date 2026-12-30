@@ -10,6 +10,7 @@ import com.dbdesk.core.DriverRegistry;
 import com.dbdesk.core.History;
 import com.dbdesk.core.MetaService;
 import com.dbdesk.core.ResultData;
+import com.dbdesk.core.RowLimit;
 import com.dbdesk.core.Settings;
 import com.dbdesk.core.SqlSplitter;
 import com.dbdesk.core.SqlTables;
@@ -138,6 +139,10 @@ public class ConsolePanel extends JPanel {
     private final Set<ResultData> openCursors = ConcurrentHashMap.newKeySet();
     private final Timer runTimer = new Timer(500, e -> showRunState());
     private volatile String schema;
+    /** 스키마나 세션 설정이 바뀔 때마다 올라가는 번호. */
+    private volatile int session;
+    /** 지금 연결에서 USE, SET 등을 실행했는지 (다시 접속하면 사라지는 설정이 있는지). */
+    private volatile boolean sessionTouched;
     private boolean autoCommit;
     private volatile boolean txPending;
     private boolean dirty;
@@ -878,6 +883,7 @@ public class ConsolePanel extends JPanel {
                 Connection c = conn; // 끊어졌으면 다음 접속 때 이 스키마로 붙는다
                 if (c != null && !c.isClosed()) info.type.applySchema(c, s);
                 schema = s;
+                session++;
                 log("스키마 변경: " + s, null);
             } catch (SQLException e) {
                 log("스키마 변경 실패: " + Ui.message(e), Ui.danger());
@@ -1297,26 +1303,28 @@ public class ConsolePanel extends JPanel {
                 st = c.createStatement();
                 r.st = st;
                 st.setFetchSize(Math.min(Settings.pageSize, 1000));
-                boolean pgBuffered = info.type == DbType.POSTGRESQL && c.getAutoCommit();
-                if (pgBuffered) st.setMaxRows(100_000);
                 // DB 가 모르는 # 주석은 떼고 보낸다 (MariaDB 말고)
                 String execSql = SqlComments.executable(s.sql, info.type);
+                int limit = RowLimit.first(c, info.type, execSql, Settings.pageSize);
+                boolean pgBuffered = limit == 0 && info.type == DbType.POSTGRESQL && c.getAutoCommit();
+                if (pgBuffered) st.setMaxRows(RowLimit.PG_MAX);
                 String desc = SqlComments.title(s.sql, info.type);
                 int stmtResults = 0;
                 if (r.cancel || r.dead) {
                     status = "취소";
                     break;
                 }
-                boolean isRs = st.execute(execSql);
+                boolean isRs = RowLimit.execute(st, info.type, execSql, limit);
                 while (!r.dead) {
                     if (isRs) {
                         ResultData d = new ResultData(execSql, info.type);
                         reading = d;
+                        d.limit(pgBuffered ? RowLimit.PG_MAX : limit, limit > 0);
+                        d.session = session;
                         d.read(st.getResultSet(), Settings.pageSize);
                         reading = null;
                         if (r.dead) break;
                         d.elapsedMs = System.currentTimeMillis() - t0;
-                        if (pgBuffered && d.rows.size() + (d.hasMore ? 1 : 0) >= 100_000) d.truncated = true;
                         if (lastOpen != null) release(lastOpen);
                         if (d.cursorOpen()) {
                             d.keep(st);
@@ -1349,6 +1357,10 @@ public class ConsolePanel extends JPanel {
                     String w = SqlTables.firstWord(s.sql);
                     if (w.equals("COMMIT") || w.equals("ROLLBACK")) txPending = false;
                     else if (!autoCommit && !DbType.isReadOnlySql(s.sql)) txPending = true;
+                    if (w.equals("USE") || w.equals("SET") || w.equals("RESET")) {
+                        session++;
+                        sessionTouched = true;
+                    }
                 }
                 done[0]++;
             } catch (SQLException e) {
@@ -1473,6 +1485,8 @@ public class ConsolePanel extends JPanel {
             }
             schema = s;
             conn = c;
+            if (sessionTouched) session++;
+            sessionTouched = false;
         }
         r.phase = "실행 중";
         log(r, "접속됨 (" + product + (s == null ? "" : ", 스키마 " + s) + ")", null);
@@ -1543,8 +1557,12 @@ public class ConsolePanel extends JPanel {
 
     void fetchMore(ResultPanel rp, int n) {
         if (busy) return;
-        if (!rp.data.cursorOpen()) {
+        if (!rp.data.canFetchMore()) {
             frame.status("커서가 닫혔습니다. 다시 실행하세요.");
+            return;
+        }
+        if (!rp.data.cursorOpen()) {
+            refetch(rp, n);
             return;
         }
         Run r = begin(true);
@@ -1575,6 +1593,100 @@ public class ConsolePanel extends JPanel {
                 });
             }
         });
+    }
+
+    /**
+     * 서버에 행 수를 제한해 조회한 결과를 더 가져온다. 제한을 늘려 SQL 을 다시 실행하고, 앞에서부터 새로 받은 행으로 바꾼다.
+     * (받은 만큼 건너뛰고 이어 붙이면, 정렬이 없는 SQL 에서 행이 빠지거나 겹칠 수 있다)
+     */
+    private void refetch(ResultPanel rp, int n) {
+        ResultData d = rp.data;
+        int old = d.rows.size();
+        Run r = begin(true);
+        r.phase = "더 가져오는 중";
+        exec.submit(() -> {
+            String msg = null;
+            ResultData got = null;
+            boolean same = false;
+            Connection c = null;
+            try {
+                long t0 = System.currentTimeMillis();
+                c = ensureConnection(r);
+                releaseForMariaDb();
+                if (c.isClosed()) c = ensureConnection(r);
+                if (d.session != session) {
+                    throw new SQLException("조회한 뒤에 스키마나 세션 설정이 바뀌어 이어서 가져올 수 없습니다. SQL 을 다시 실행하세요.");
+                }
+                log(r, "> 더 가져오기: SQL 을 다시 실행합니다.", Ui.gray());
+                ResultData t = requery(r, c, d, n == Integer.MAX_VALUE ? n : old + n, RowLimit.next(info.type, old, n));
+                int size = t.rows.size();
+                String time = " · " + (System.currentTimeMillis() - t0) + " ms";
+                if ((t.stopped || t.lowMemory) && size <= old) { // 이미 보여 준 만큼도 못 받았으면 버린다
+                    if (!r.dead) release(t);
+                    msg = t.stopped ? "가져오기를 취소했습니다." : "메모리가 부족해 더 가져오지 못했습니다.";
+                } else {
+                    got = t;
+                    same = t.startsWith(d.rows);
+                    msg = same ? String.format("%,d행 더 가져옴", size - old) + time
+                            : String.format("%,d행을 새로 표시했습니다 (다시 조회하니 순서나 내용이 달라짐)", size) + time;
+                    if (t.stopped) msg += " · 취소됨 (이어서 더 가져올 수 있습니다)";
+                    if (t.lowMemory) msg += " · 메모리가 부족해 멈춤";
+                    if (t.truncated) msg += String.format(" · 화면에는 %,d행까지만 표시합니다", size);
+                }
+                if (t.lowMemory || t.truncated) log(r, msg + ". 전체가 필요하면 'CSV 저장 > 전체 다시 조회해서 저장'을 쓰세요.", Ui.warn());
+            } catch (Throwable e) {
+                boolean lost = e instanceof SQLException && MetaService.isConnError((SQLException) e);
+                boolean cancelled = r.cancel && !lost;
+                log(r, cancelled ? "가져오기를 취소했습니다." : "가져오기 오류: " + failure(e), cancelled ? Ui.warn() : Ui.danger());
+                msg = cancelled ? "가져오기를 취소했습니다." : "가져오기 오류: 로그를 확인하세요.";
+                if (lost && c != null && !r.dead) dropConnection(c);
+            } finally {
+                r.st = null;
+                String m = msg;
+                ResultData t = got;
+                boolean append = same;
+                SwingUtilities.invokeLater(() -> {
+                    if (t != null && !r.dead) {
+                        rp.refilled(t, append);
+                        if (d.cursorOpen()) {
+                            openCursors.add(d);
+                            if (!results.contains(rp)) exec.submit(() -> release(d)); // 기다리는 동안 탭을 닫음
+                        }
+                    }
+                    if (end(r)) {
+                        rp.updateInfo();
+                        if (m != null) frame.status(m);
+                    }
+                });
+            }
+        });
+    }
+
+    /** d 의 SQL 을 제한을 바꿔 다시 실행하고 n 행까지 읽는다. */
+    private ResultData requery(Run r, Connection c, ResultData d, int n, int limit) throws SQLException {
+        Statement st = c.createStatement();
+        ResultData t = new ResultData(d.sql, d.db);
+        t.keep(st);
+        t.limit(limit, true);
+        boolean ok = false;
+        boolean reading = false;
+        try {
+            r.st = st;
+            st.setFetchSize(Math.min(Settings.pageSize, 1000));
+            if (r.cancel || r.dead) throw new SQLException("취소됨");
+            if (!RowLimit.execute(st, info.type, d.sql, limit)) throw new SQLException("조회 결과가 없습니다.");
+            reading = true;
+            r.fetching = true;
+            t.read(st.getResultSet(), n, () -> r.cancel || r.dead, total -> r.phase = String.format("가져오는 중 %,d행", total));
+            if (!d.sameColumns(t)) throw new SQLException("조회 결과의 컬럼이 바뀌었습니다. SQL 을 다시 실행하세요.");
+            ok = true;
+            return t;
+        } finally {
+            if (!ok && !r.dead) {
+                if (reading && t.cursorOpen()) t.failed(st); // 남은 행을 다 읽지 않고 닫게
+                release(t);
+            }
+        }
     }
 
     /** 결과의 SQL 을 새 커넥션으로 다시 실행해 CSV 로 저장 (전체 행). */

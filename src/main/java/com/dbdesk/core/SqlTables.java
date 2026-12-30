@@ -202,6 +202,36 @@ public final class SqlTables {
         return "";
     }
 
+    /** 데이터를 바꾸거나 잠그지 않는 조회인지 (행을 일부만 받거나 다시 실행해도 되는지). 애매하면 false. */
+    public static boolean isPlainQuery(String sql, DbType t) {
+        String w = firstWord(sql);
+        if (!w.equals("SELECT") && !w.equals("WITH") && !w.equals("VALUES") && !w.equals("TABLE")) return false;
+        for (Tok k : lex(sql, t)) {
+            if (k.kind != TK.WORD) continue;
+            switch (k.text.toUpperCase(Locale.ROOT)) {
+                case "INSERT": case "UPDATE": case "DELETE": case "MERGE": case "INTO": // SELECT INTO, FOR UPDATE, WITH ... DELETE
+                case "SHARE": case "NEXTVAL": case "SETVAL":
+                    return false;
+                default:
+                    break;
+            }
+        }
+        return true;
+    }
+
+    /** 결과 전체에 걸리는 LIMIT / FETCH FIRST 가 SQL 에 있는지 (서브쿼리 안의 것은 빼고). */
+    public static boolean hasOwnLimit(String sql, DbType t) {
+        List<Tok> toks = lex(sql, t);
+        boolean wrapped = !toks.isEmpty() && toks.get(0).sym('('); // (SELECT ... LIMIT 10) 처럼 통째로 묶은 경우
+        int depth = 0;
+        for (Tok k : toks) {
+            if (k.sym('(')) depth++;
+            else if (k.sym(')')) depth--;
+            else if ((depth == 0 || wrapped) && (k.word("LIMIT") || k.word("FETCH"))) return true;
+        }
+        return false;
+    }
+
     /** WHERE 없는 UPDATE / DELETE 인지 (실행 전 확인용). */
     public static boolean isUnboundedWrite(String sql, DbType t) {
         String w = firstWord(sql);

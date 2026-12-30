@@ -28,6 +28,9 @@ public final class Settings {
     /** DB 트리와 Files 패널 사이 칸막이 위치 (-1 이면 기본). */
     public static int filesSplit = -1;
 
+    /** 마지막으로 CSV 를 저장한 폴더 (비어 있으면 문서 폴더). */
+    public static String csvDir = "";
+
     private Settings() {
     }
 
@@ -54,6 +57,7 @@ public final class Settings {
         windowBounds = p.getProperty("windowBounds", "");
         treeWidth = parse(p.getProperty("treeWidth"), 300);
         filesSplit = parse(p.getProperty("filesSplit"), -1);
+        csvDir = p.getProperty("csvDir", "");
         fileRoots.clear();
         int n = parse(p.getProperty("fileRoots"), 0);
         for (int i = 0; i < n; i++) {
@@ -74,6 +78,7 @@ public final class Settings {
         p.setProperty("windowBounds", windowBounds);
         p.setProperty("treeWidth", String.valueOf(treeWidth));
         p.setProperty("filesSplit", String.valueOf(filesSplit));
+        p.setProperty("csvDir", csvDir);
         p.setProperty("fileRoots", String.valueOf(fileRoots.size()));
         for (int i = 0; i < fileRoots.size(); i++) p.setProperty("fileRoot" + i, fileRoots.get(i));
         try (Writer w = Files.newBufferedWriter(file(), StandardCharsets.UTF_8)) {

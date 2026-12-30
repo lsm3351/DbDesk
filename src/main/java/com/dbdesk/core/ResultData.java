@@ -8,10 +8,12 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
- * 조회 결과 하나. 첫 페이지를 읽은 뒤 행이 더 남아 있으면 커서를 열어 둔 채로 "더 가져오기"를 지원한다.
- * fetchMore / closeCursor 는 콘솔의 실행 스레드에서만 부른다.
+ * 조회 결과 하나. 첫 페이지를 읽은 뒤 행이 더 남아 있으면 "더 가져오기"를 지원한다.
+ * 서버에 행 수를 제한해 조회했으면(RowLimit) 제한을 늘려 다시 실행하고, 아니면 커서를 열어 두었다가 이어서 읽는다.
+ * fetch / closeCursor 는 콘솔의 실행 스레드에서만 부른다.
  */
 public class ResultData {
 
@@ -35,15 +37,25 @@ public class ResultData {
     public final String sql;
     public final DbType db;
     public final List<Col> cols = new ArrayList<>();
-    public final List<Object[]> rows = new ArrayList<>();
+    public List<Object[]> rows = new ArrayList<>();
     public boolean hasMore;
-    /** PG 자동커밋 상태의 최대 행 제한에 걸렸는지. */
+    /** PG 자동커밋 상태의 최대 행 제한(RowLimit.PG_MAX)에 걸렸는지. */
     public boolean truncated;
     public long elapsedMs;
 
     /** 사용자가 멈춰서 / 메모리가 부족해서 도중에 그만 읽었는지. */
     public volatile boolean stopped;
     public volatile boolean lowMemory;
+
+    /** 실행할 때 콘솔의 세션 상태 번호. 그 뒤로 스키마 등이 바뀌었으면 같은 SQL 이 다른 결과를 낼 수 있다. */
+    public int session;
+
+    /** 서버에 건 행 제한 (0 이면 없음). */
+    private int limit;
+    /** 제한을 늘려 다시 실행하면 더 가져올 수 있는지. */
+    private boolean limited;
+    /** 서버가 보낸 것을 끝까지 읽었는지. */
+    private boolean ended;
 
     private volatile Statement st;
     private volatile ResultSet rs;
@@ -53,11 +65,21 @@ public class ResultData {
         this.db = db;
     }
 
+    /** 읽기 전에: 실행할 때 건 행 제한(0 이면 없음)과, 제한을 늘려 다시 실행해도 되는 조회인지. */
+    public void limit(int limit, boolean again) {
+        this.limit = limit;
+        limited = again;
+    }
+
     /** 메타데이터와 첫 페이지를 읽는다. */
     public void read(ResultSet rs, int pageSize) throws SQLException {
+        read(rs, pageSize, () -> false, null);
+    }
+
+    public void read(ResultSet rs, int n, java.util.function.BooleanSupplier stop, java.util.function.IntConsumer progress) throws SQLException {
         readColumns(rs);
         this.rs = rs;
-        fetch(pageSize, () -> false, null);
+        fetch(n, stop, progress);
     }
 
     /** 컬럼 정보만 읽는다 (커서는 건드리지 않음). */
@@ -128,33 +150,87 @@ public class ResultData {
         stopped = false;
         lowMemory = false;
         int count = 0;
-        int cn = cols.size();
-        boolean more = false;
+        boolean end = false;
         while (count < n) {
             if (stop.getAsBoolean()) {
                 stopped = true;
-                more = true;
                 break;
             }
             if (count > 0 && count % 200 == 0 && Memory.low()) {
                 lowMemory = true;
-                more = true;
                 break;
             }
             if (!rs.next()) {
-                more = false;
+                end = true;
                 break;
             }
-            Object[] row = new Object[cn];
-            for (int i = 0; i < cn; i++) row[i] = Values.read(rs, i + 1, cols.get(i).sqlType, db);
-            rows.add(row);
+            readRow(rs);
             count++;
-            more = true;
             if (progress != null && count % 1000 == 0) progress.accept(rows.size());
         }
-        hasMore = more && (count == n || stopped || lowMemory);
-        if (!hasMore) closeCursor();
+        boolean full = limit > 0 && rows.size() >= limit && !stopped && !lowMemory;
+        if (full && !end) { // 제한만큼 받았으면 서버는 이미 끝났다
+            end = !rs.next();
+            if (!end) { // 서버가 제한을 따르지 않았다: 커서를 열어 두고 이어서 읽는다
+                readRow(rs);
+                count++;
+                limit(0, false);
+            }
+        }
+        truncated = end && full && db == DbType.POSTGRESQL && limit >= RowLimit.PG_MAX;
+        hasMore = !end || full && !truncated;
+        ended = end;
+        if (end) closeCursor();
         return count;
+    }
+
+    private void readRow(ResultSet rs) throws SQLException {
+        int cn = cols.size();
+        Object[] row = new Object[cn];
+        for (int i = 0; i < cn; i++) row[i] = Values.read(rs, i + 1, cols.get(i).sqlType, db);
+        rows.add(row);
+    }
+
+    /** "더 가져오기"를 할 수 있는지. 커서가 닫혔어도 제한을 걸어 조회한 결과면 다시 실행해서 가져온다. */
+    public boolean canFetchMore() {
+        return hasMore && (rs != null || limited);
+    }
+
+    /** 제한을 늘려 다시 조회한 결과로 바꾼다 (컬럼과 코멘트는 그대로). 화면 스레드에서 부른다. */
+    public void adopt(ResultData d) {
+        rows = d.rows;
+        hasMore = d.hasMore;
+        truncated = d.truncated;
+        stopped = d.stopped;
+        lowMemory = d.lowMemory;
+        limit = d.limit;
+        limited = d.limited;
+        ended = d.ended;
+        st = d.st;
+        rs = d.rs;
+        d.abandon();
+    }
+
+    /** 컬럼 구성이 같은지. */
+    public boolean sameColumns(ResultData d) {
+        if (cols.size() != d.cols.size()) return false;
+        for (int i = 0; i < cols.size(); i++) {
+            if (!cols.get(i).label.equals(d.cols.get(i).label) || cols.get(i).sqlType != d.cols.get(i).sqlType) return false;
+        }
+        return true;
+    }
+
+    /** 앞쪽 행이 before 와 같은지 (같으면 화면에서는 뒤에 더하기만 하면 된다). */
+    public boolean startsWith(List<Object[]> before) {
+        if (rows.size() < before.size()) return false;
+        for (int r = 0; r < before.size(); r++) {
+            Object[] a = before.get(r);
+            Object[] b = rows.get(r);
+            for (int i = 0; i < a.length; i++) {
+                if (!Objects.equals(a[i], b[i]) && !Objects.equals(Values.text(a[i]), Values.text(b[i]))) return false;
+            }
+        }
+        return true;
     }
 
     /** 커서를 넘겨받아 열어 둔다 (다음 페이지용). */
@@ -171,6 +247,7 @@ public class ResultData {
     public void failed(Statement st) {
         this.st = st;
         hasMore = true;
+        ended = false;
     }
 
     /** 연결을 강제로 끊었을 때: 닫으려고 기다리지 않고 커서를 버린다. */
@@ -188,7 +265,7 @@ public class ResultData {
         Statement st = this.st;
         if (rs == null && st == null) return;
         // MariaDB 는 스트리밍 결과를 닫을 때 남은 행을 모두 읽으므로, 먼저 서버에서 멈춘다
-        boolean killed = hasMore && db == DbType.MARIADB && st != null && Conns.killMariaDbQuery(st);
+        boolean killed = hasMore && !ended && db == DbType.MARIADB && st != null && Conns.killMariaDbQuery(st);
         try {
             if (rs != null) rs.close();
         } catch (SQLException ignored) {

@@ -110,6 +110,20 @@ public final class TestAccess {
         return sb + (end == b.length ? "" : "!");
     }
 
+    /** CSV 저장 창에 text 를 적었을 때 쓰게 될 파일. 못 쓰는 경로면 "!". dir 은 적은 경로가 이미 있는 폴더인지. */
+    public static String savePath(String text, boolean dir) {
+        try {
+            java.nio.file.Path p = SavePathDialog.parse(text, java.nio.file.Paths.get("C:\\data"));
+            return SavePathDialog.target(p, dir || SavePathDialog.endsWithSeparator(text), "부서.csv").toString();
+        } catch (IllegalArgumentException e) {
+            return "!";
+        }
+    }
+
+    public static String safeName(String s) {
+        return SavePathDialog.safeName(s);
+    }
+
     private static java.awt.Point tabPoint(javax.swing.JTabbedPane t, double x) {
         java.awt.Rectangle r = t.getBoundsAt((int) x);
         return new java.awt.Point(r.x + (int) (r.width * (x - (int) x)), r.y + r.height / 2);

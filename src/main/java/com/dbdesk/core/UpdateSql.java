@@ -74,17 +74,23 @@ public final class UpdateSql {
 
         Set<String> out = new LinkedHashSet<>(); // 조인으로 같은 행이 여러 번 나오면 하나만
         int noKey = 0;
+        int bigBlob = 0;
         for (Object[] row : rows) {
             if (byKey && pk.stream().anyMatch(k -> row[idx.get(k)] == null)) { // OUTER JOIN 에서 짝이 없는 행
                 noKey++;
                 continue;
             }
             StringBuilder sb = new StringBuilder("UPDATE ").append(table);
-            for (int n = 0; n < sets.size(); n++) {
-                int k = sets.get(n);
-                sb.append(n == 0 ? "\nSET " : "\n  , ").append(db.quote(names.get(k))).append(" = ")
+            int first = sb.length();
+            for (int k : sets) {
+                if (Values.partial(row[idx.get(k)])) { // 앞부분만 받은 큰 BLOB: 넣으면 원래 값이 지워진다
+                    bigBlob++;
+                    continue;
+                }
+                sb.append(sb.length() == first ? "\nSET " : "\n  , ").append(db.quote(names.get(k))).append(" = ")
                         .append(Values.literal(row[idx.get(k)], db));
             }
+            if (sb.length() == first) continue;
             for (int n = 0; n < where.size(); n++) {
                 int k = where.get(n);
                 Object v = row[idx.get(k)];
@@ -93,12 +99,14 @@ public final class UpdateSql {
             }
             out.add(sb.append(";\n").toString());
         }
-        if (out.isEmpty()) return new Result("", 0, "선택한 행의 기본키가 비어 있어 UPDATE 문을 만들 수 없습니다.");
+        if (out.isEmpty()) return new Result("", 0, bigBlob > 0 ? "큰 BLOB 값은 UPDATE 문으로 만들 수 없습니다."
+                : "선택한 행의 기본키가 비어 있어 UPDATE 문을 만들 수 없습니다.");
         String warn = byKey ? "" : pkTotal > 0
                 ? "조회 결과에 기본키가 모두 들어 있지 않아 다른 컬럼을 조건으로 썼습니다. 여러 행이 바뀔 수 있습니다."
                 : "기본키를 찾지 못해 조회한 컬럼을 조건으로 썼습니다. 여러 행이 바뀔 수 있습니다.";
         String sql = (warn.isEmpty() ? "" : "-- 주의: " + warn + "\n") + String.join("\n", out);
-        return new Result(sql, out.size(), warn + (noKey > 0 ? (warn.isEmpty() ? "" : " ") + "기본키가 빈 " + noKey + "행은 뺐습니다." : ""));
+        Result r = new Result(sql, out.size(), warn + (noKey > 0 ? (warn.isEmpty() ? "" : " ") + "기본키가 빈 " + noKey + "행은 뺐습니다." : ""));
+        return bigBlob == 0 ? r : r.withWarning("큰 BLOB 값 " + bigBlob + "개는 SQL 로 옮길 수 없어 SET 에서 뺐습니다.");
     }
 
     private static ColumnInfo find(List<ColumnInfo> l, String name) {
