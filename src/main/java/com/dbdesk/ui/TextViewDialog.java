@@ -21,13 +21,15 @@ import java.util.function.Consumer;
 /** 긴 값, DDL 보기 창. 값이 JSON 이면 들여쓰기해서 보여 준다. */
 public class TextViewDialog extends JDialog {
 
-    public static void show(Component parent, String title, String text, boolean sql, Consumer<String> insert) {
+    /** sql: 보여 줄 글이 SQL 이면 그 DB 종류, 아니면 null. */
+    public static void show(Component parent, String title, String text, com.dbdesk.core.DbType sql, Consumer<String> insert) {
         Window w = parent instanceof Window ? (Window) parent : javax.swing.SwingUtilities.getWindowAncestor(parent);
         new TextViewDialog(w, title, text, sql, insert).setVisible(true);
     }
 
-    private TextViewDialog(Window owner, String title, String text, boolean sql, Consumer<String> insert) {
+    private TextViewDialog(Window owner, String title, String text, com.dbdesk.core.DbType db, Consumer<String> insert) {
         super(owner, title, ModalityType.MODELESS);
+        boolean sql = db != null;
         String pretty = sql ? null : JsonFormat.format(text);
         boolean json = pretty != null;
         RSyntaxTextArea ta = new RSyntaxTextArea(json ? pretty : text);
@@ -42,6 +44,7 @@ public class TextViewDialog extends JDialog {
         if (json) sp.getGutter().setExpandedFoldRenderStrategy(org.fife.ui.rtextarea.ExpandedFoldRenderStrategy.ALWAYS); // 접기 화살표를 늘 보이게
         sp.setBorder(BorderFactory.createEmptyBorder());
         Themes.styleEditor(ta);
+        if (sql) SqlColors.install(ta, () -> db);
         if (json) ta.getFoldManager().reparse(); // 기다리지 않고 바로 접을 수 있게
         // 키가 숫자 값과 같은 색이 되지 않게
         if (json) ta.getSyntaxScheme().getStyle(Token.VARIABLE).foreground = ta.getSyntaxScheme().getStyle(Token.FUNCTION).foreground;

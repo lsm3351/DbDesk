@@ -77,6 +77,7 @@ public class HistoryDialog extends JDialog {
         Ui.key(list, "ENTER", "insert", this::insert);
 
         preview.setSyntaxEditingStyle(SyntaxConstants.SYNTAX_STYLE_SQL);
+        SqlColors.install(preview, () -> com.dbdesk.core.DbType.H2); // 어느 DB 의 SQL 이든 무난하게
         preview.setEditable(false);
         Themes.styleEditor(preview);
 

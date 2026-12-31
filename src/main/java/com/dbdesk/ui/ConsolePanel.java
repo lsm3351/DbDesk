@@ -7,6 +7,7 @@ import com.dbdesk.core.Consoles;
 import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.DbType;
 import com.dbdesk.core.DriverRegistry;
+import com.dbdesk.core.FileLinks;
 import com.dbdesk.core.History;
 import com.dbdesk.core.MetaService;
 import com.dbdesk.core.NameLookup;
@@ -22,7 +23,6 @@ import com.dbdesk.core.SqlFormatter;
 import com.dbdesk.core.SqlChecker;
 import com.dbdesk.core.SqlComments;
 import com.dbdesk.core.SqlErrors;
-import org.fife.ui.rsyntaxtextarea.RSyntaxTextAreaEditorKit;
 import org.fife.ui.rsyntaxtextarea.SyntaxConstants;
 import org.fife.ui.rtextarea.RTextScrollPane;
 import org.fife.ui.rtextarea.SearchContext;
@@ -129,10 +129,13 @@ public class ConsolePanel extends JPanel {
 
     final SqlEditor editor = new SqlEditor(20, 80);
     private SqlMarks marks;
+    private SqlColors colors;
     /** 검사할 때 쓸 이름 찾기. 접속을 바꾸면 새로 만든다. */
     private NameLookup names;
     /** 스키마를 바꾸는 문장을 직접 실행해, 지금 어느 스키마인지 확신할 수 없는지. */
     private volatile boolean schemaUnsure;
+    /** 사용자가 스키마 목록에서 고른 스키마 (SQL 파일이면 다음에 열 때도 쓴다). 고르지 않았으면 null. */
+    private volatile String chosenSchema;
     private final JTabbedPane bottom = new JTabbedPane();
     private final JTextPane log = new JTextPane();
     /** DB 작업 스레드. 강제 중단하면 막힌 스레드를 버리고 새로 만든다. */
@@ -194,6 +197,10 @@ public class ConsolePanel extends JPanel {
         this.fileConsole = sqlFile != null;
         this.file = sqlFile != null ? sqlFile.toAbsolutePath().normalize()
                 : Consoles.file(info.id, number);
+        if (fileConsole) {
+            FileLinks.Link l = FileLinks.get(file);
+            if (l != null && l.connId.equals(info.id) && !l.schema.isEmpty()) schema = chosenSchema = l.schema;
+        }
 
         // ---- 에디터
         editor.setSyntaxEditingStyle(SyntaxConstants.SYNTAX_STYLE_SQL);
@@ -216,6 +223,7 @@ public class ConsolePanel extends JPanel {
             public void removeUpdate(DocumentEvent e) { markDirty(); }
             public void changedUpdate(DocumentEvent e) { }
         });
+        colors = SqlColors.install(editor, () -> this.info.type);
         marks = new SqlMarks(editor, new SqlMarks.Source() {
             @Override
             public DbType type() {
@@ -396,7 +404,7 @@ public class ConsolePanel extends JPanel {
             if (a != null) a.actionPerformed(new java.awt.event.ActionEvent(editor, 0, null));
         });
         ed.put(Keymap.FORMAT, this::formatSql);
-        ed.put(Keymap.COMMENT, () -> rstaAction(RSyntaxTextAreaEditorKit.rstaToggleCommentAction));
+        ed.put(Keymap.COMMENT, () -> editor.toggleComment(SqlComments.lineMarker(info.type)));
         ed.put(Keymap.UPPER, () -> changeCase(true));
         ed.put(Keymap.LOWER, () -> changeCase(false));
         ed.put(Keymap.DUP_LINE, editor::duplicateLines);
@@ -459,11 +467,6 @@ public class ConsolePanel extends JPanel {
     private static String tip(String text, String id) {
         String k = Keymap.display(id);
         return k.isEmpty() ? text : text + " (" + k + ")";
-    }
-
-    private void rstaAction(String name) {
-        javax.swing.Action a = editor.getActionMap().get(name);
-        if (a != null) a.actionPerformed(new java.awt.event.ActionEvent(editor, java.awt.event.ActionEvent.ACTION_PERFORMED, null));
     }
 
     /** 에디터 오른쪽 클릭 메뉴 앞에 실행/편집 항목을 붙인다. */
@@ -831,9 +834,12 @@ public class ConsolePanel extends JPanel {
         info = ci;
         meta = frame.meta(ci);
         schema = null;
+        chosenSchema = null;
         schemaUnsure = false;
+        rememberFile();
         names = lookup();
         marks.forget();
+        colors.refresh();
         autoCommit = ci.autoCommit;
         autoCommitBox.setSelected(autoCommit);
         txPending = false;
@@ -847,6 +853,11 @@ public class ConsolePanel extends JPanel {
         refreshConsoleBox();
         frame.refreshTree(old);
         editor.requestFocusInWindow();
+    }
+
+    /** SQL 파일이면 지금 접속과 고른 스키마를 기억한다. 다음에 이 파일을 열 때 쓴다. */
+    private void rememberFile() {
+        if (fileConsole) FileLinks.put(file, info.id, chosenSchema);
     }
 
     boolean isDirty() {
@@ -873,10 +884,16 @@ public class ConsolePanel extends JPanel {
             } catch (SQLException ignored) {
                 // 무시
             }
-            return new Object[]{list, target};
+            return new Object[]{list, target, cur};
         }, r -> {
             @SuppressWarnings("unchecked") List<String> list = (List<String>) r[0];
-            fillSchemaBox(list, (String) r[1]);
+            String target = (String) r[1];
+            if (target.equals(chosenSchema) && conn == null && list.stream().noneMatch(target::equalsIgnoreCase)) {
+                log("지난번에 쓴 스키마 " + target + " 이(가) 없어 기본 스키마를 씁니다.", Ui.warn());
+                schema = chosenSchema = null;
+                target = info.defaultSchema.isBlank() ? (String) r[2] : info.defaultSchema;
+            }
+            fillSchemaBox(list, target);
             marks.refresh(); // 이제 테이블 이름을 확인할 수 있다
         }, err -> log("스키마 목록을 읽지 못했습니다: " + Ui.message(err), Ui.danger()));
     }
@@ -915,6 +932,8 @@ public class ConsolePanel extends JPanel {
                 Connection c = conn; // 끊어졌으면 다음 접속 때 이 스키마로 붙는다
                 if (c != null && !c.isClosed()) info.type.applySchema(c, s);
                 schema = s;
+                chosenSchema = s;
+                rememberFile();
                 session++;
                 schemaUnsure = false;
                 SwingUtilities.invokeLater(marks::forget);
@@ -1542,7 +1561,16 @@ public class ConsolePanel extends JPanel {
         try {
             c.setAutoCommit(autoCommit);
             String target = schema != null ? schema : info.defaultSchema;
-            if (target != null && !target.isBlank()) info.type.applySchema(c, target);
+            if (target != null && !target.isBlank()) {
+                try {
+                    info.type.applySchema(c, target);
+                } catch (SQLException e) {
+                    if (!target.equals(chosenSchema) || MetaService.isConnError(e)) throw e;
+                    log(r, "스키마 " + target + " 을(를) 쓸 수 없어 기본 스키마로 접속합니다.", Ui.warn());
+                    chosenSchema = null;
+                    if (!info.defaultSchema.isBlank()) info.type.applySchema(c, info.defaultSchema);
+                }
+            }
             try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(info.type.currentSchemaSql())) {
                 s = rs.next() ? rs.getString(1) : target;
             }
@@ -1564,6 +1592,7 @@ public class ConsolePanel extends JPanel {
             sessionTouched = false;
             schemaUnsure = false;
         }
+        rememberFile();
         r.phase = "실행 중";
         log(r, "접속됨 (" + product + (s == null ? "" : ", 스키마 " + s) + ")", null);
         SwingUtilities.invokeLater(() -> selectSchemaInBox(s));
@@ -1624,7 +1653,7 @@ public class ConsolePanel extends JPanel {
             exec.submit(() -> release(rp.data));
         });
         JMenuItem sql = new JMenuItem("SQL 보기");
-        sql.addActionListener(a -> TextViewDialog.show(this, rp.title, rp.data.sql, true, this::insertText));
+        sql.addActionListener(a -> TextViewDialog.show(this, rp.title, rp.data.sql, rp.data.db, this::insertText));
         m.add(pin);
         m.add(sql);
         m.add(close);
@@ -2084,6 +2113,7 @@ public class ConsolePanel extends JPanel {
     void applySettings() {
         Themes.styleEditor(editor);
         marks.recolor();
+        colors.refresh();
         marks.refresh();
         log.setFont(Themes.editorFont().deriveFont((float) Math.max(11, Settings.editorFontSize - 1)));
         for (ResultPanel rp : results) rp.commentsReady(); // 헤더 회색 다시 계산

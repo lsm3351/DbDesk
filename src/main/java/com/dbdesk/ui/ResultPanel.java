@@ -454,7 +454,7 @@ public class ResultPanel extends JPanel {
         if (r < 0 || c < 0) return;
         Object v = table.getValueAt(r, c);
         String label = data.cols.get(table.convertColumnIndexToModel(c)).label;
-        TextViewDialog.show(this, label, v == null ? "" : Values.text(v), false, null);
+        TextViewDialog.show(this, label, v == null ? "" : Values.text(v), null, null);
     }
 
     private int[] selectedModelColumns() {

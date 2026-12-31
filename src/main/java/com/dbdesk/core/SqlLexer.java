@@ -20,7 +20,7 @@ final class SqlLexer {
         if (c == '\'') return Kind.STRING;
         if (c == '"') return Kind.QUOTED_IDENT;
         if (c == '`' && t == DbType.MARIADB) return Kind.QUOTED_IDENT;
-        if (c == '-' && n == '-') return Kind.LINE_COMMENT;
+        if (c == '-' && n == '-' && !(t == DbType.MARIADB && minusMinus(s, i))) return Kind.LINE_COMMENT;
         // # 주석: MariaDB 는 어디서나, 다른 DB 는 줄 맨 앞(앞에 공백만)일 때. 실행할 때 DbDesk 가 떼고 보낸다.
         if (c == '#' && (t == DbType.MARIADB || atLineStart(s, i))) return Kind.LINE_COMMENT;
         if (c == '/' && n == '*') return Kind.BLOCK_COMMENT;
@@ -35,6 +35,11 @@ final class SqlLexer {
             return Kind.STRING;
         }
         return null;
+    }
+
+    /** MariaDB 의 a--1 처럼 빼기 두 번인지. MariaDB 는 -- 뒤에 빈칸이 있어야 주석이지만, 줄 앞이나 빈칸 뒤의 --x 는 주석으로 쓴 것으로 본다. */
+    private static boolean minusMinus(String s, int i) {
+        return i > 0 && identChar(s.charAt(i - 1)) && i + 2 < s.length() && !Character.isWhitespace(s.charAt(i + 2));
     }
 
     /** 특수 토큰의 끝(다음 문자 위치). 줄 주석은 줄바꿈 문자 앞에서 멈춘다. */

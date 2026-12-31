@@ -55,10 +55,12 @@ public final class SqlComments {
 
     /**
      * DB 로 보낼 SQL. MariaDB 가 아니면 줄 맨 앞 # 주석을 지운다 (Oracle/PG 는 # 을 주석으로 모른다).
+     * MariaDB 는 빈칸 없는 --설명 을 주석으로 모르므로 # 으로 바꾼다 (글자 수는 그대로).
      * 줄 위치는 그대로 두어 오류 위치가 바뀌지 않게 한다.
      */
     public static String executable(String sql, DbType t) {
-        if (t == DbType.MARIADB || sql.indexOf('#') < 0) return sql;
+        if (t == DbType.MARIADB) return mariaComments(sql);
+        if (sql.indexOf('#') < 0) return sql;
         StringBuilder sb = null;
         int last = 0;
         int i = 0;
@@ -80,6 +82,25 @@ public final class SqlComments {
         if (sb == null) return sql;
         sb.append(sql, last, n);
         return sb.toString().trim();
+    }
+
+    private static String mariaComments(String sql) {
+        if (!sql.contains("--")) return sql;
+        StringBuilder sb = new StringBuilder(sql);
+        int i = 0;
+        while (i < sql.length()) {
+            SqlLexer.Kind k = SqlLexer.kindAt(sql, i, DbType.MARIADB);
+            if (k == SqlLexer.Kind.LINE_COMMENT && sql.charAt(i) == '-' && i + 2 < sql.length() && !Character.isWhitespace(sql.charAt(i + 2))) {
+                sb.replace(i, i + 2, "# ");
+            }
+            i = k == null ? i + 1 : Math.max(SqlLexer.skip(sql, i, DbType.MARIADB), i + 1);
+        }
+        return sb.toString();
+    }
+
+    /** 이 DB 에서 쓸 줄 주석 표시 (주석 단축키). */
+    public static String lineMarker(DbType t) {
+        return t == DbType.MARIADB ? "# " : "-- ";
     }
 
     /** {@link #executable} 로 만든 SQL 의 위치 pos 가 원래 SQL 의 어디인지. */

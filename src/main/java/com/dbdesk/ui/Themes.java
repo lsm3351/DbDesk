@@ -21,7 +21,7 @@ import java.util.Map;
 
 /**
  * 라이트/다크 테마. FlatLaf 의 macOS 스타일 테마를 바탕으로 둥근 모서리, 얇은 스크롤바,
- * 줄무늬 그리드를 쓰고, SQL 에디터 색은 테마에 맞춘 전용 팔레트로 칠한다.
+ * 줄무늬 그리드를 쓴다. SQL 에디터 색은 DataGrip 기본 테마(Light, Dark)를 따른다.
  */
 public final class Themes {
     private Themes() {
@@ -30,8 +30,8 @@ public final class Themes {
     /** 에디터 색 팔레트. */
     private static final class Palette {
         Color bg, fg, currentLine, selection, caret, gutterBg, gutterFg, bracket, occurrence, found;
-        Color keyword, function, dataType, string, number, comment, operator, ident;
-        boolean boldKeywords;
+        Color keyword, function, column, outerColumn, string, number, comment;
+        boolean italicComments, boldOuter;
     }
 
     private static Palette palette(boolean dark) {
@@ -47,15 +47,13 @@ public final class Themes {
             p.bracket = new Color(0x3B514D);
             p.occurrence = new Color(0x373B41);
             p.found = new Color(0x6B5A1E); // 찾은 단어: 밝은 글자가 읽히는 어두운 노랑
-            p.keyword = new Color(0xC678DD);
-            p.function = new Color(0x61AFEF);
-            p.dataType = new Color(0xE5C07B);
-            p.string = new Color(0x98C379);
-            p.number = new Color(0xD19A66);
-            p.comment = new Color(0x7F848E);
-            p.operator = new Color(0x56B6C2);
-            p.ident = new Color(0xBCBEC4);
-            p.boldKeywords = false;
+            p.keyword = new Color(0xCF8E6D);
+            p.function = new Color(0x57AAF7);
+            p.column = new Color(0xC77DBB);
+            p.outerColumn = new Color(0x9876AA);
+            p.string = new Color(0x6AAB73);
+            p.number = new Color(0x2AACB8);
+            p.comment = new Color(0x7A7E85);
         } else {
             p.bg = Color.WHITE;
             p.fg = new Color(0x080808);
@@ -69,13 +67,13 @@ public final class Themes {
             p.found = new Color(0xFFE27A);
             p.keyword = new Color(0x0033B3);
             p.function = new Color(0x00627A);
-            p.dataType = new Color(0x871094);
+            p.column = new Color(0x871094);
+            p.outerColumn = new Color(0x660E7A);
             p.string = new Color(0x067D17);
             p.number = new Color(0x1750EB);
             p.comment = new Color(0x8C8C8C);
-            p.operator = new Color(0x080808);
-            p.ident = new Color(0x080808);
-            p.boldKeywords = true;
+            p.italicComments = true;
+            p.boldOuter = true;
         }
         return p;
     }
@@ -160,23 +158,27 @@ public final class Themes {
             if (s.getStyle(i) == null) s.setStyle(i, new Style(p.fg));
             else s.getStyle(i).foreground = p.fg;
         }
-        set(s, Token.RESERVED_WORD, p.keyword, p.boldKeywords ? bold : null);
-        set(s, Token.RESERVED_WORD_2, p.keyword, p.boldKeywords ? bold : null);
-        set(s, Token.FUNCTION, p.function, null);
-        set(s, Token.DATA_TYPE, p.dataType, null);
+        Font comment = p.italicComments ? italic : null;
+        set(s, Token.RESERVED_WORD, p.keyword, null);
+        set(s, Token.RESERVED_WORD_2, p.keyword, null);
+        set(s, Token.FUNCTION, p.function, italic);
+        set(s, SqlColors.COLUMN, p.column, null);
+        set(s, SqlColors.OUTER_COLUMN, p.outerColumn, p.boldOuter ? bold : null);
+        s.getStyle(SqlColors.OUTER_COLUMN).underline = true;
+        set(s, Token.DATA_TYPE, p.keyword, null);
         set(s, Token.LITERAL_STRING_DOUBLE_QUOTE, p.string, null);
         set(s, Token.LITERAL_CHAR, p.string, null);
-        set(s, Token.LITERAL_BACKQUOTE, p.ident, null);
+        set(s, Token.LITERAL_BACKQUOTE, p.fg, null);
         set(s, Token.LITERAL_NUMBER_DECIMAL_INT, p.number, null);
         set(s, Token.LITERAL_NUMBER_FLOAT, p.number, null);
         set(s, Token.LITERAL_NUMBER_HEXADECIMAL, p.number, null);
         set(s, Token.LITERAL_BOOLEAN, p.keyword, null);
-        set(s, Token.COMMENT_EOL, p.comment, italic);
-        set(s, Token.COMMENT_MULTILINE, p.comment, italic);
-        set(s, Token.COMMENT_DOCUMENTATION, p.comment, italic);
-        set(s, Token.OPERATOR, p.operator, null);
+        set(s, Token.COMMENT_EOL, p.comment, comment);
+        set(s, Token.COMMENT_MULTILINE, p.comment, comment);
+        set(s, Token.COMMENT_DOCUMENTATION, p.comment, comment);
+        set(s, Token.OPERATOR, p.fg, null);
         set(s, Token.SEPARATOR, p.fg, null);
-        set(s, Token.IDENTIFIER, p.ident, null);
+        set(s, Token.IDENTIFIER, p.fg, null);
         set(s, Token.VARIABLE, p.number, null);
         set(s, Token.PREPROCESSOR, p.comment, null);
         set(s, Token.ERROR_IDENTIFIER, p.fg, null);

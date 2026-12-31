@@ -312,7 +312,8 @@ class FilesPanel extends JPanel {
                 m.add(item("Files 에서 빼기 (폴더는 지우지 않음)", () -> removeRoot(fd.path)));
             }
         } else {
-            m.add(item("열기", () -> frame.openFile(fd.path, null)));
+            ConnectionInfo last = frame.lastConnection(fd.path);
+            m.add(item(last == null ? "열기" : "열기 (" + last.name + ")", () -> frame.openFile(fd.path, null)));
             JMenu with = new JMenu("접속을 골라 열기");
             for (ConnectionInfo ci : frame.connections()) {
                 JMenuItem it = item((ci.folder.isEmpty() ? "" : ci.folder + " / ") + ci.name, () -> frame.openFile(fd.path, ci));
@@ -380,6 +381,7 @@ class FilesPanel extends JPanel {
         if (name == null || name.trim().isEmpty() || name.trim().equals(fd.path.getFileName().toString())) return;
         try {
             Files.move(fd.path, fd.path.resolveSibling(name.trim()));
+            com.dbdesk.core.FileLinks.move(fd.path, fd.path.resolveSibling(name.trim()));
         } catch (IOException ex) {
             Ui.error(this, "이름 바꾸기 실패", ex);
             return;

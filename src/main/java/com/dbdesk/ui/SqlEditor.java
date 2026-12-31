@@ -860,6 +860,62 @@ public class SqlEditor extends RSyntaxTextArea {
         return new int[]{l1, l2};
     }
 
+    /**
+     * 줄 주석 켜기/끄기 (선택이 걸친 모든 줄). 모두 주석이면 풀고, 아니면 줄 맨 앞에 marker 를 붙인다.
+     * 풀 때는 --, # 어느 쪽이든 뗀다.
+     */
+    public void toggleComment(String marker) {
+        exitBlock();
+        try {
+            int[] ln = selectedLines();
+            List<Integer> lines = new ArrayList<>();
+            boolean all = true;
+            for (int l = ln[0]; l <= ln[1]; l++) {
+                String s = lineText(l);
+                if (s.isBlank()) continue;
+                lines.add(l);
+                String t = s.stripLeading();
+                all &= t.startsWith("--") || t.startsWith("#");
+            }
+            if (lines.isEmpty()) { // 빈 줄 하나면 거기서 주석을 쓰기 시작한다
+                insert(marker, getLineStartOffset(ln[0]));
+                setCaretPosition(getLineStartOffset(ln[0]) + marker.length());
+                return;
+            }
+            boolean selected = getSelectionStart() != getSelectionEnd();
+            boolean fromLineStart = selected && getSelectionStart() == getLineStartOffset(ln[0]);
+            javax.swing.text.Position from = getDocument().createPosition(getSelectionStart());
+            javax.swing.text.Position to = getDocument().createPosition(getSelectionEnd());
+            beginAtomicEdit();
+            try {
+                for (int l : lines) {
+                    int at = getLineStartOffset(l);
+                    if (all) {
+                        String s = lineText(l);
+                        int a = s.length() - s.stripLeading().length();
+                        int b = a + (s.charAt(a) == '#' ? 1 : 2);
+                        if (b < s.length() && s.charAt(b) == ' ') b++;
+                        getDocument().remove(at + a, b - a);
+                    } else {
+                        getDocument().insertString(at, marker, null);
+                    }
+                }
+            } finally {
+                endAtomicEdit();
+            }
+            if (selected) select(fromLineStart ? getLineStartOffset(ln[0]) : from.getOffset(), to.getOffset()); // 붙인 표시까지 선택에 들어가게
+            else setCaretPosition(to.getOffset());
+        } catch (BadLocationException ignored) {
+            // 무시
+        }
+    }
+
+    private String lineText(int line) throws BadLocationException {
+        int a = getLineStartOffset(line);
+        String s = getText(a, getLineEndOffset(line) - a);
+        return s.endsWith("\n") ? s.substring(0, s.length() - 1) : s;
+    }
+
     /** 줄 복제. 한 줄 안의 선택이면 선택한 글자만 바로 뒤에 복제한다. */
     public void duplicateLines() {
         exitBlock();

@@ -43,6 +43,10 @@ public final class SqlFormatter {
     private static final Set<String> JOIN_WORDS = new HashSet<>(Arrays.asList(
             "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER", "STRAIGHT_JOIN"));
 
+    /** JOIN 아래 ON 과, 그 조건을 잇는 AND/OR 의 들여쓰기. */
+    private static final int ON_INDENT = 5;
+    private static final int ON_AND_INDENT = 9;
+
     enum T { WORD, NUMBER, STRING, QIDENT, LINE_COMMENT, BLOCK_COMMENT, OPEN, CLOSE, COMMA, SEMI, DOT, OP }
 
     static final class Tok {
@@ -391,8 +395,20 @@ public final class SqlFormatter {
                         emit(t, up);
                         continue;
                     }
+                    if (up.equals("ON") && lv.clause.equals("JOIN") && !(prev != null && prev.type == T.DOT)) {
+                        newline(lv.base + ON_INDENT);
+                        emit(t, up);
+                        lv.clause = "ON";
+                        lv.listIndent = lv.base + ON_INDENT + 3;
+                        continue;
+                    }
+                    if ((up.equals("AND") || up.equals("OR")) && lv.clause.equals("ON") && !betweenAnd(i)) {
+                        newline(lv.base + ON_AND_INDENT);
+                        emit(t, up);
+                        continue;
+                    }
                     if ((up.equals("AND") || up.equals("OR")) && !betweenAnd(i)
-                            && (lv.clause.equals("WHERE") || lv.clause.equals("HAVING") || lv.clause.equals("JOIN")
+                            && (lv.clause.equals("WHERE") || lv.clause.equals("HAVING")
                             || lv.clause.equals("CONNECT BY") || lv.clause.equals("START WITH") || lv.clause.equals("WHEN MATCHED"))) {
                         newline(lv.base + 2);
                         emit(t, up);

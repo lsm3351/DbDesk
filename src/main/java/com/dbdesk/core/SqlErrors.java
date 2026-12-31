@@ -109,11 +109,12 @@ public final class SqlErrors {
             Matcher m = NEAR.matcher(msg);
             if (!m.find()) return null;
             String near = m.group(1).replace("\r", "");
+            String sent = SqlComments.executable(sql, DbType.MARIADB); // 서버가 받은 글 (글자 수는 같다)
             int line = Integer.parseInt(m.group(2));
             if (near.isEmpty()) return token(sql, DbType.MARIADB, sql.length()); // 문장이 덜 끝남
             for (; !near.isEmpty(); near = near.substring(0, near.length() - 1)) { // 80자에서 한글이 잘렸을 수 있다
                 int best = -1;
-                for (int i = sql.indexOf(near); i >= 0; i = sql.indexOf(near, i + 1)) {
+                for (int i = sent.indexOf(near); i >= 0; i = sent.indexOf(near, i + 1)) {
                     if (best < 0 || lineOf(sql, i) == line && lineOf(sql, best) != line) best = i;
                     else if (lineOf(sql, i) == line && sql.length() - i == near.length()) best = i; // 문장 끝까지 이어지는 쪽
                 }

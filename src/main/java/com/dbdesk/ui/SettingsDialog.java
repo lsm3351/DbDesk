@@ -36,7 +36,7 @@ public class SettingsDialog extends JDialog {
         font.setSelectedItem(Settings.editorFont);
         JSpinner size = new JSpinner(new SpinnerNumberModel(Settings.editorFontSize, 9, 32, 1));
         JSpinner page = new JSpinner(new SpinnerNumberModel(Settings.pageSize, 50, 100000, 100));
-        JCheckBox blank = new JCheckBox("빈 줄을 문장 구분으로 사용 (Toad/Orange 방식)", Settings.blankLineDelimiter);
+        JCheckBox blank = new JCheckBox("빈 줄을 문장 구분으로 사용 (세미콜론으로 끝낸 문장은 빈 줄이 있어도 이어짐)", Settings.blankLineDelimiter);
         JCheckBox noWhere = new JCheckBox("WHERE 없는 UPDATE/DELETE 실행 전에 확인", Settings.confirmNoWhere);
 
         JCheckBox check = new JCheckBox("입력 중 SQL 오류 표시 (빨간 밑줄)", Settings.sqlCheck);

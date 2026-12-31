@@ -2,6 +2,7 @@ package com.dbdesk;
 
 import com.dbdesk.core.DbType;
 import com.dbdesk.core.SqlChecker;
+import com.dbdesk.core.SqlColorizer;
 import com.dbdesk.core.SqlErrors;
 import com.dbdesk.core.SqlSplitter;
 
@@ -89,6 +90,7 @@ class CheckerTest {
         wrong();
         messages();
         errors();
+        colors();
     }
 
     private static final DbType[] ALL = {DbType.ORACLE, DbType.MARIADB, DbType.POSTGRESQL};
@@ -284,6 +286,56 @@ class CheckerTest {
         SelfTest.check("만든 테이블", "[TMP_A] [B] [C] []", SqlChecker.createdNames("create temporary table if not exists x.tmp_a (id int)", DbType.MARIADB) + " "
                 + SqlChecker.createdNames("rename a to b", DbType.ORACLE) + " " + SqlChecker.createdNames("select 1 into temp c from d", DbType.POSTGRESQL) + " "
                 + SqlChecker.createdNames("drop table a", DbType.ORACLE));
+    }
+
+    // ------------------------------------------------------------------ 색칠 (단어 종류)
+
+    /** 함수 / 컬럼 / 보통 글자(테이블, 별칭) 로 칠할 단어들. */
+    private static void color(DbType t, String sql, String functions, String columns, String plain) {
+        SelfTest.check(t + " 색: " + sql, functions + " / " + columns + " / " + plain, SqlColorizer.describe(sql, t, SqlColorizer.Kind.FUNCTION) + " / "
+                + SqlColorizer.describe(sql, t, SqlColorizer.Kind.COLUMN) + " / " + SqlColorizer.describe(sql, t, SqlColorizer.Kind.PLAIN));
+    }
+
+    private static void colors() {
+        DbType o = DbType.ORACLE;
+        DbType m = DbType.MARIADB;
+        DbType p = DbType.POSTGRESQL;
+        for (DbType t : ALL) {
+            color(t, "select id, ename as nm, count(*) cnt from emp", "count", "id ename", "nm cnt emp");
+            color(t, "select e.id, e.ename from hr.emp e where e.sal >= 1.5 and deptno = 10", "", "id ename sal deptno", "e e hr emp e e");
+            color(t, "select max(sal) total, deptno from emp group by deptno having total > 1 order by total desc, deptno", "max", "sal deptno deptno deptno", "total emp total total");
+            color(t, "insert into emp (id, ename) values (1, lower('A'))", "lower", "id ename", "emp");
+            color(t, "update emp set ename = trim(ename), sal = 1 where id = 1", "trim", "ename ename sal id", "emp");
+            color(t, "with x as (select id from emp) select x.id from x", "", "id id", "x emp x x");
+            color(t, "create table emp (id decimal(10) primary key, nm varchar(20), constraint pk primary key (id))", "", "id nm id", "emp pk");
+            color(t, "select left(ename, 1), replace(ename, 'a', 'b') from emp a left join dept d on a.deptno = d.deptno", "left replace", "ename ename deptno deptno", "emp a dept d a d");
+            color(t, "select cast(sal as varchar(10)), extract(year from hired), year from emp", "cast extract", "sal hired year", "emp");
+            color(t, "comment on column emp.ename is 'x'", "", "ename", "emp");
+            SelfTest.check(t + " 바깥 컬럼", "id", SqlColorizer.describe("select e.id from emp e where exists (select 1 from dept d where d.x = e.id)", t, SqlColorizer.Kind.OUTER_COLUMN));
+            SelfTest.check(t + " 문자열/숫자/주석", "'a--' 1 . 5 -- x 'y", SqlColorizer.describe("select 'a--', 1.5 from t -- x 'y", t, SqlColorizer.Kind.STRING, SqlColorizer.Kind.NUMBER, SqlColorizer.Kind.COMMENT));
+        }
+        color(o, "select nvl(e.mgr, 0), sysdate, rownum, pkg_code.get_nm(e.id) from emp e, dept d where e.id = d.id(+) and e.nm = :nm", "nvl sysdate get_nm", "mgr rownum id id id nm", "e pkg_code e emp e dept d e d e nm");
+        color(o, "select \"사번\", e.\"이름\" as \"성명\" from emp e", "", "\"사번\" \"이름\"", "e \"성명\" emp e");
+        color(o, "create or replace procedure p1 (a in number) is v_x number; begin select ename into v_x from emp where id = a; pkg.log(v_x); v_x := nvl(a, 1); end;",
+                "p1 log nvl", "ename id", "a v_x v_x emp a pkg v_x v_x a");
+        color(o, "select sum(sal) over (partition by deptno order by hired) s, type, value from emp", "sum", "sal deptno hired type value", "s emp");
+        color(m, "select `id`, date_format(hired, \"%Y\") d, if(a = 1, now(), null), @x from `emp`", "date_format if now", "`id` hired a", "d x `emp`");
+        color(m, "select timestampdiff(month, a, b), date(c) from t on", "timestampdiff date", "a b c", "t");
+        SelfTest.check("MariaDB # 주석", "# it's 메모", SqlColorizer.describe("# it's 메모\nselect 1", m, SqlColorizer.Kind.COMMENT));
+        color(p, "select id::text, now() - interval '1 day', a->>'k' from emp e returning id", "now", "id a id", "emp e");
+        color(p, "create function f(x int) returns int as $$ declare v int; begin select count(*) into v from emp where id = x; return v; end; $$ language plpgsql", "f count", "id", "x v v emp x v plpgsql");
+        // 단어는 앞에서부터 겹치지 않고, 글자와 숫자가 빠짐없이 들어 있어야 한다
+        String all = "select a.b, 'x' \"y\", 1.5e3, /* c */ f(1) from t a -- d\n where x = :p;\n\nselect q'[it's]' from dual";
+        for (DbType t : ALL) {
+            int end = 0;
+            StringBuilder rest = new StringBuilder();
+            for (SqlColorizer.Span x : SqlColorizer.classify(all, t, true)) {
+                if (x.start < end) rest.append("겹침");
+                rest.append(all, Math.min(end, x.start), x.start);
+                end = Math.max(end, x.end);
+            }
+            SelfTest.check(t + " 빠진 단어 없음", "", rest.append(all.substring(end)).toString().replaceAll("[^A-Za-z0-9가-힣]", ""));
+        }
     }
 
     // ------------------------------------------------------------------ 실행 오류 위치

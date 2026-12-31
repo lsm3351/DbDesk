@@ -34,6 +34,16 @@ public final class TestAccess {
         return (ed.isBlockActive() ? "열|" : "끝|") + ed.getText().replace('\n', '/');
     }
 
+    /** 글자 from~to 를 선택하고 주석 단축키를 times 번 누른 뒤의 본문 (줄바꿈은 /) 과 선택된 글. */
+    public static String comment(String text, int from, int to, com.dbdesk.core.DbType t, int times) {
+        SqlEditor ed = new SqlEditor(5, 40);
+        ed.setText(text);
+        ed.select(from, to);
+        for (int i = 0; i < times; i++) ed.toggleComment(com.dbdesk.core.SqlComments.lineMarker(t));
+        String sel = ed.getSelectedText();
+        return (ed.getText() + (sel == null ? "" : " [" + sel + "]")).replace('\n', '/');
+    }
+
     /** n 줄짜리 목록을 두 번 채우는 동안 줄을 그려 본 횟수. 줄 수에 비례해 늘면 큰 목록에서 화면이 멈춘다. */
     public static int listFillCost(int n) {
         int[] count = new int[1];

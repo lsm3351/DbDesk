@@ -4,6 +4,7 @@ import com.dbdesk.core.AppPaths;
 import com.dbdesk.core.ColumnInfo;
 import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.ConnectionStore;
+import com.dbdesk.core.FileLinks;
 import com.dbdesk.core.Consoles;
 import com.dbdesk.core.DriverRegistry;
 import com.dbdesk.core.MetaService;
@@ -472,7 +473,14 @@ public class MainFrame extends JFrame {
         return conns;
     }
 
-    /** SQL 파일을 콘솔로 연다 (이미 열려 있으면 그 탭으로). ci 가 null 이면 지금 쓰는 접속. */
+    /** 이 SQL 파일에 마지막으로 쓴 접속. 기억한 것이 없거나 지운 접속이면 null. */
+    ConnectionInfo lastConnection(Path sqlFile) {
+        FileLinks.Link l = FileLinks.get(sqlFile);
+        if (l != null) for (ConnectionInfo c : conns) if (c.id.equals(l.connId)) return c;
+        return null;
+    }
+
+    /** SQL 파일을 콘솔로 연다 (이미 열려 있으면 그 탭으로). ci 가 null 이면 이 파일에 마지막으로 쓴 접속, 없으면 지금 쓰는 접속. */
     void openFile(Path p, ConnectionInfo ci) {
         Path abs = p.toAbsolutePath().normalize();
         for (ConsolePanel c : consoleList()) {
@@ -482,11 +490,13 @@ public class MainFrame extends JFrame {
                 return;
             }
         }
-        ConnectionInfo use = ci != null ? ci : currentConnection();
+        ConnectionInfo last = lastConnection(abs);
+        ConnectionInfo use = ci != null ? ci : last != null ? last : currentConnection();
         if (use == null) {
             JOptionPane.showMessageDialog(this, "SQL 파일을 실행할 접속이 없습니다. 먼저 접속을 추가하세요.");
             return;
         }
+        if (ci != null && ci != last) FileLinks.put(abs, ci.id, ""); // 골라서 열었으면 바로 기억한다
         ConsolePanel cp = new ConsolePanel(this, use, meta(use), 0, abs);
         consoles.addTab("", null, cp);
         updateConsoleTab(cp);
@@ -494,6 +504,7 @@ public class MainFrame extends JFrame {
         updateCenter();
         cp.refreshConsoleBox();
         cp.focusEditor();
+        if (use == last) status(abs.getFileName() + ": 지난번에 쓴 접속으로 열었습니다 (" + use.name + ")");
     }
 
     /** 콘솔 탭의 제목/아이콘/설명을 지금 상태로. */
@@ -758,7 +769,7 @@ public class MainFrame extends JFrame {
         status("DDL 읽는 중 ...");
         Ui.bg(() -> meta(ci).ddl(t), ddl -> {
             status(" ");
-            TextViewDialog.show(this, "DDL - " + t.name, ddl, true, text -> insertIntoConsole(ci, text));
+            TextViewDialog.show(this, "DDL - " + t.name, ddl, ci.type, text -> insertIntoConsole(ci, text));
         }, err -> Ui.error(this, "DDL 조회 실패", err));
     }
 

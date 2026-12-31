@@ -6,6 +6,7 @@ import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.ConnectionStore;
 import com.dbdesk.core.DbType;
 import com.dbdesk.core.DriverRegistry;
+import com.dbdesk.core.FileLinks;
 import com.dbdesk.core.MetaService;
 import com.dbdesk.core.ResultData;
 import com.dbdesk.core.RowLimit;
@@ -40,6 +41,7 @@ public class SelfTest {
         columnEdit();
         json();
         consoles();
+        fileLinks();
         if (h2Available()) h2(); else System.out.println("  (H2 not found in lib-test: DB tests skipped)");
         System.out.println("  self test: " + passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);
@@ -59,6 +61,39 @@ public class SelfTest {
         List<String> out = new java.util.ArrayList<>();
         for (SqlSplitter.Stmt s : l) out.add(s.sql);
         return out;
+    }
+
+    static void fileLinks() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Paths.get("C:\\work\\sql 모음");
+        java.nio.file.Path a = dir.resolve("정산=2024 #1.sql");
+        java.nio.file.Path b = dir.resolve("b.sql");
+        check("file link none", null, FileLinks.get(a));
+        FileLinks.put(a, "id-1", "HR");
+        FileLinks.put(b, "id-2", null);
+        check("file link", "id-1/HR id-2/", link(a) + " " + link(b));
+        check("file link same path", "id-1/HR", link(java.nio.file.Paths.get("c:\\WORK\\x\\..\\SQL 모음\\정산=2024 #1.SQL")));
+        FileLinks.put(a, "id-3", "x|y");
+        check("file link changed", "id-3/x|y", link(a));
+        FileLinks.move(a, dir.resolve("c.sql"));
+        check("file link renamed", "null id-3/x|y id-2/", FileLinks.get(a) + " " + link(dir.resolve("c.sql")) + " " + link(b));
+        java.nio.file.Path f = com.dbdesk.core.AppPaths.dataFile("file-connections.properties");
+        StringBuilder many = new StringBuilder();
+        for (int i = 0; i < 1200; i++) many.append("k").append(i).append('=').append(1000 + i).append("|id|\n");
+        java.nio.file.Files.writeString(f, many + "bad=\\u12\n");
+        check("file link broken file", null, FileLinks.get(b)); // 깨진 파일이어도 열 때 오류가 나지 않는다
+        java.nio.file.Files.writeString(f, many);
+        FileLinks.put(b, "id-9", "");
+        java.util.Properties p = new java.util.Properties();
+        try (java.io.Reader r = java.nio.file.Files.newBufferedReader(f)) {
+            p.load(r);
+        }
+        check("file link limit", "1000 null 1201|id| id-9/", p.size() + " " + p.getProperty("k200") + " " + p.getProperty("k201") + " " + link(b));
+        java.nio.file.Files.delete(f);
+    }
+
+    private static String link(java.nio.file.Path p) {
+        FileLinks.Link l = FileLinks.get(p);
+        return l == null ? "null" : l.connId + "/" + l.schema;
     }
 
     static void consoles() throws Exception {
@@ -137,6 +172,25 @@ public class SelfTest {
         check("title none", "null", String.valueOf(com.dbdesk.core.SqlComments.title("select 1 -- x", o)));
         check("exec strip hash", "select * from dept", com.dbdesk.core.SqlComments.executable("#부서별 인원\nselect * from dept", o));
         check("exec keep mariadb", "#a\nselect 1", com.dbdesk.core.SqlComments.executable("#a\nselect 1", m));
+        // MariaDB 는 -- 뒤에 빈칸이 없으면 주석으로 모른다
+        String[][] dash = {{"--select 1\nselect 2", "# select 1\nselect 2"}, {"select a --이름\n     , b --1차\nfrom t", "select a # 이름\n     , b # 1차\nfrom t"},
+                {"-- a\n--\n----\nselect 5--3, a--1", "-- a\n--\n# --\nselect 5--3, a--1"}, {"select '--x', \"--y\", `--z` /* --w */ # --v", "select '--x', \"--y\", `--z` /* --w */ # --v"},
+                {"select 1 --", "select 1 --"}, {"select (1)--x\n,2", "select (1)# x\n,2"}};
+        for (String[] d : dash) check("exec maria " + d[0], d[1], com.dbdesk.core.SqlComments.executable(d[0], m));
+        check("exec oracle dash kept", "--select 1\nselect 2", com.dbdesk.core.SqlComments.executable("--select 1\nselect 2", o));
+        check("split maria dash", "2", String.valueOf(SqlSplitter.split("--설명; 주석\nselect 5--3; select 2", m, true).size()));
+
+        check("comment maria", "# select 1", com.dbdesk.ui.TestAccess.comment("select 1", 3, 3, m, 1));
+        check("comment oracle", "-- select 1", com.dbdesk.ui.TestAccess.comment("select 1", 3, 3, o, 1));
+        check("comment off", "select 1", com.dbdesk.ui.TestAccess.comment("select 1", 3, 3, m, 2));
+        check("comment lines", "a/# b//#   c/d [# b//#   c]", com.dbdesk.ui.TestAccess.comment("a\nb\n\n  c\nd", 2, 8, m, 1));
+        check("comment lines off", "a/b//  c/d [b//  c]", com.dbdesk.ui.TestAccess.comment("a\nb\n\n  c\nd", 2, 8, m, 2));
+        check("comment mixed", "# # a/# b [# # a/# b]", com.dbdesk.ui.TestAccess.comment("# a\nb", 0, 5, m, 1));
+        check("comment mixed off", "# a/b [# a/b]", com.dbdesk.ui.TestAccess.comment("# a\nb", 0, 5, m, 2));
+        check("comment old dash off", "a/  b [a/  b]", com.dbdesk.ui.TestAccess.comment("--a\n  -- b", 0, 10, m, 1));
+        check("comment blank line", "x/# ", com.dbdesk.ui.TestAccess.comment("x\n", 2, 2, m, 1));
+        check("comment next line start", "# a/b [# a/]", com.dbdesk.ui.TestAccess.comment("a\nb", 0, 2, m, 1));
+
         check("exec keep string", "select '#x' from t", com.dbdesk.core.SqlComments.executable("select '#x' from t", o));
         check("exec mid hash kept", "select a#b from t", com.dbdesk.core.SqlComments.executable("select a#b from t", o));
         check("split hash oracle", "1", String.valueOf(SqlSplitter.split("#설명; 이건 주석\nselect 1 from dual", o, true).size()));
@@ -209,8 +263,26 @@ public class SelfTest {
 
     static void formatter() {
         DbType o = DbType.ORACLE;
-        check("fmt select", "SELECT e.empno\n     , e.ename\nFROM emp e\nJOIN dept d ON d.deptno = e.deptno\nWHERE e.sal > 100\n  AND e.deptno IN (10, 20)\nORDER BY e.empno",
+        check("fmt select", "SELECT e.empno\n     , e.ename\nFROM emp e\nJOIN dept d\n     ON d.deptno = e.deptno\nWHERE e.sal > 100\n  AND e.deptno IN (10, 20)\nORDER BY e.empno",
                 com.dbdesk.core.SqlFormatter.formatOne("select e.empno, e.ename from emp e join dept d on d.deptno=e.deptno where e.sal>100 and e.deptno in (10,20) order by e.empno", o));
+        check("fmt join on and", "SELECT *\nFROM emp e\nINNER JOIN dept d\n     ON d.deptno = e.deptno\n         AND d.use_yn = 'Y'\n         OR d.x BETWEEN 1 AND 2\n"
+                + "LEFT OUTER JOIN loc l\n     ON l.id = d.loc_id\nWHERE e.sal > 100\n  AND e.status = 'A'",
+                com.dbdesk.core.SqlFormatter.formatOne("select * from emp e inner join dept d on d.deptno=e.deptno and d.use_yn='Y' or d.x between 1 and 2 left outer join loc l on l.id=d.loc_id where e.sal>100 and e.status='A'", o));
+        check("fmt join subquery", "SELECT *\nFROM a\nJOIN (\n    SELECT id\n    FROM b\n    JOIN c\n         ON c.id = b.id\n             AND c.k = 1\n    WHERE b.x = 1\n      AND b.y = 2\n) t\n     ON t.id = a.id\n         AND (t.k = 1 OR t.k = 2)",
+                com.dbdesk.core.SqlFormatter.formatOne("select * from a join (select id from b join c on c.id=b.id and c.k=1 where b.x=1 and b.y=2) t on t.id=a.id and (t.k=1 or t.k=2)", o));
+        check("fmt join comment", "SELECT *\nFROM a\nJOIN b -- 부서\n     ON b.id = a.id -- 키\n         AND b.k = 1",
+                com.dbdesk.core.SqlFormatter.formatOne("select * from a join b -- 부서\n on b.id=a.id -- 키\n and b.k=1", o));
+        check("fmt join using", "SELECT *\nFROM a\nJOIN b USING (id)\nCROSS JOIN c\nWHERE a.x = 1\n  AND a.y = 2",
+                com.dbdesk.core.SqlFormatter.formatOne("select * from a join b using (id) cross join c where a.x=1 and a.y=2", o));
+        check("fmt merge on", "MERGE INTO t\nUSING s ON (t.a = s.a AND t.b = s.b)\nWHEN MATCHED THEN\nUPDATE\nSET c = 1",
+                com.dbdesk.core.SqlFormatter.formatOne("merge into t using s on (t.a=s.a and t.b=s.b) when matched then update set c=1", o));
+        check("fmt update join", "UPDATE a\nJOIN b\n     ON b.id = a.id\n         AND b.k = 1\nSET a.x = b.x\n  , a.y = 2\nWHERE a.z = 3",
+                com.dbdesk.core.SqlFormatter.formatOne("update a join b on b.id=a.id and b.k=1 set a.x=b.x, a.y=2 where a.z=3", DbType.MARIADB));
+        // 정렬한 것을 다시 정렬해도 그대로
+        for (String q : new String[]{"select * from a join b on a.x=b.x and a.y=b.y where a.z=1 and a.w=2", "select * from a left join (select 1 x from d) b on a.x=b.x or a.y=1"}) {
+            String once = com.dbdesk.core.SqlFormatter.formatOne(q, o);
+            check("fmt 두 번: " + q, once, com.dbdesk.core.SqlFormatter.formatOne(once, o));
+        }
         check("fmt between", "SELECT *\nFROM t\nWHERE a BETWEEN 1 AND 2\n  OR b = 'x and y'",
                 com.dbdesk.core.SqlFormatter.formatOne("select * from t where a between 1 and 2 or b='x and y'", o));
         check("fmt func", "SELECT count(*)\n     , nvl(a, 0)\nFROM t\nGROUP BY a\n       , b",
@@ -255,6 +327,32 @@ public class SelfTest {
         check("q quote", 2, sqls("select q'[a;b]' from dual; select 2 from dual", DbType.ORACLE, true).size());
         check("mariadb backslash", 2, sqls("select 'it\\'s;' ; select 2", DbType.MARIADB, true).size());
         check("parens keep blank", 1, sqls("select (1\n\n+2) from dual", DbType.ORACLE, true).size());
+
+        // 세미콜론으로 끝낸 문장은 빈 줄이 있어도 시작한 곳부터 한 문장
+        String[][] joined = {
+                {"select *\n  from a\n where x = 1\n\n   and y = 2;", "1"},
+                {"select *\n\nfrom a\n\nwhere x = 1\n\norder by z\n\ndesc;", "1"},
+                {"select 1\n\nselect *\nfrom b\n\nwhere x = 1;\n\nselect 3", "3"},
+                {"select * from a\nwhere x = 1\n\nand y = 2", "2"}, // 세미콜론이 없으면 전처럼 빈 줄에서 나눔
+                {"select * from a\n\n-- 조건\n\nwhere x = 1;", "1"},
+                {"-- 설명\n\nselect * from a;", "1"},
+                {"select a,\n\n       b\n  from t;", "1"}, {"select a\n\n  , b from t\n\n;", "1"},
+                {"insert into t (a, b)\n\nselect a, b from s\n\nwhere a = 1;", "1"}, {"insert into t (a)\n\nvalues (1);", "1"},
+                {"insert into t (a) values (1)\n\nselect * from t;", "2"},
+                {"update t\n\nset a = 1\n\nwhere b = 2;", "1"}, {"update t set a = 1\n\nupdate t set a = 2;", "2"},
+                {"with x as (select 1)\n\nselect * from x;", "1"}, {"select 1\n\nunion all\n\nselect 2;", "1"}, {"select 1 union all\n\nselect 2\n\norder by 1;", "1"},
+                {"create table x as\n\nselect * from y;", "1"}, {"create view v as\n\nwith a as (select 1) select * from a;", "1"},
+                {"select * from t\n\nstart with p is null\n\nconnect by prior a = p;", "1"}, {"select * from t\n\nfor\n\nupdate;", "1"},
+                {"merge into t using s on (t.a = s.a)\n\nwhen matched then\n\nupdate set b = 1\n\ndelete where c = 1\n\nwhen not matched then\n\ninsert (a) values (1);", "1"},
+                {"select * from a\n\nselct * from b;", "2"}, {"select * from a\n\nset names utf8;", "2"}, {"select * from a\n\n(select 1) union (select 2);", "2"},
+                {"select * from a\n\nwhere x = 1\n/\nselect 2", "2"}, {"메모\n\nselect 1\n\nfrom a;", "2"}, {"메모\n\n메모2;", "2"},
+                {"commit\n\nselect 1;", "2"}, {"select replace(a, 'x', 'y')\n\n, b\n\nfrom t;", "1"}, {"select case when a = 1\n\nthen 2 end\n\nfrom t;\n\n\nselect 5\n\nfrom u;", "2"},
+                {"select * from a\n\ncreate or replace procedure p is\nbegin\n  x;\n\n  y;\nend;\n/\nselect 1", "3"}};
+        for (String[] j : joined) check("빈 줄: " + j[0], j[1], sqls(j[0], DbType.ORACLE, true).size());
+        check("빈 줄 문장 전체", "[select *\n  from a\n\n where x = 1]", sqls("select 9\n\nselect *\n  from a\n\n where x = 1;", DbType.ORACLE, true).subList(1, 2));
+        String gap = "select 1\n\nselect *\nfrom a\n\nwhere x = 1;";
+        for (int at : new int[]{12, 20, 28, 30, gap.length()}) check("빈 줄 문장에서 실행 " + at, "select *\nfrom a\n\nwhere x = 1",
+                SqlSplitter.at(SqlSplitter.split(gap, DbType.MARIADB, true), gap, at).sql);
 
         String text = "select 1;\nselect 2;\n\nselect 3";
         List<SqlSplitter.Stmt> l = SqlSplitter.split(text, DbType.ORACLE, true);

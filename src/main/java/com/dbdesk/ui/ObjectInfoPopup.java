@@ -31,6 +31,7 @@ import javax.swing.text.JTextComponent;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -42,6 +43,8 @@ import java.awt.datatransfer.StringSelection;
 import java.awt.datatransfer.Transferable;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.sql.SQLException;
@@ -315,6 +318,10 @@ final class ObjectInfoPopup {
         root.add(sp, BorderLayout.CENTER);
         root.add(south, BorderLayout.SOUTH);
         d.setContentPane(root);
+        // 제목 줄이 없는 창이라 머리와 빈 곳을 잡아 옮긴다 (표에서 끄는 것은 셀 선택)
+        head.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+        head.setToolTipText("끌어서 창 옮기기");
+        moveBy(d, head, root, south, btns);
 
         // ---- 키: Esc 닫기, ↑↓ 는 표 이동
         JComponent rp = d.getRootPane();
@@ -373,6 +380,32 @@ final class ObjectInfoPopup {
         }
         d.setVisible(true);
         filter.requestFocusInWindow();
+    }
+
+    /** handles 를 마우스로 끌면 창이 따라 움직인다. */
+    private static void moveBy(Window w, JComponent... handles) {
+        MouseAdapter m = new MouseAdapter() {
+            private Point grab; // 창 왼쪽 위에서 잡은 곳까지
+
+            @Override
+            public void mousePressed(MouseEvent e) {
+                grab = SwingUtilities.isLeftMouseButton(e) ? new Point(e.getXOnScreen() - w.getX(), e.getYOnScreen() - w.getY()) : null;
+            }
+
+            @Override
+            public void mouseDragged(MouseEvent e) {
+                if (grab != null) w.setLocation(e.getXOnScreen() - grab.x, e.getYOnScreen() - grab.y);
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                grab = null;
+            }
+        };
+        for (JComponent h : handles) {
+            h.addMouseListener(m);
+            h.addMouseMotionListener(m);
+        }
     }
 
     private static void moveSel(JTable t, int dir) {
