@@ -205,7 +205,15 @@ public class SelfTest {
         check("ident quoted", "[public, Emp]", com.dbdesk.ui.TestAccess.identAt("from public.\"Emp\" x", 14));
         check("ident none", "[]", com.dbdesk.ui.TestAccess.identAt("select 1 ", 9));
         check("match contains", "1", com.dbdesk.ui.TestAccess.match("COM_MENU", "menu"));
-        check("match prefix", "2", com.dbdesk.ui.TestAccess.match("MENU_AUTH", "menu"));
+        check("match prefix", "3", com.dbdesk.ui.TestAccess.match("MENU_AUTH", "menu"));
+        String[][] ranks = {{"USER_NM", "", "usernm", "2"}, {"USER_NM", "", "user_nm", "0"}, {"USERNM", "", "user_n", "2"}, {"TB_USER_NM", "", "usernm", "1"},
+                {"REG_USER_ID", "", "ruser", "0"}, {"A_B", "", "_", "1"}, {"AB", "", "_", "0"}, {"DEPT_NO", "", "TNO", "1"},
+                {"EMP_NM", "사원 명", "사원명", "2"}, {"EMP_NM", "사원명", "사원", "3"}, {"EMP_NM", "담당 사원 명(한글)", "사원명한글", "1"}, {"CUST_ID", "고객ID", "고객id", "3"},
+                {"CUST_ID", "고객번호", "사원", "0"}, {"CUST_ID", "", "고객", "0"}, {"사원_번호", "", "사원번", "2"}, {"EMP_NM", "user name", "username", "0"}};
+        for (String[] m : ranks) check("match " + m[0] + "[" + m[1] + "] <- " + m[2], m[3], com.dbdesk.ui.TestAccess.match(m[0], m[1], m[2]));
+        com.dbdesk.core.NameMatch nm = new com.dbdesk.core.NameMatch(" 주문 일자 ");
+        check("filter match", "true false true true", nm.matches("ORD_DT", "주문일자(접수)") + " " + nm.matches("ORD_DT", "주문") + " "
+                + new com.dbdesk.core.NameMatch("").matches("A", "") + " " + new com.dbdesk.core.NameMatch("(접").matches("A", "주문 (접수)"));
         check("match none", "0", com.dbdesk.ui.TestAccess.match("EMP", "menu"));
         check("list fill cost", true, com.dbdesk.ui.TestAccess.listFillCost(500) <= 4);
         check("info copy cell", "NAME", com.dbdesk.ui.TestAccess.infoCopy(1, 1, 1, 1));

@@ -56,6 +56,7 @@ public final class Keymap {
     public static final String COMMIT = "tx.commit";
     public static final String ROLLBACK = "tx.rollback";
     public static final String COMPLETE = "edit.complete";
+    public static final String COMPLETE2 = "edit.complete2";
     public static final String FORMAT = "edit.format";
     public static final String COMMENT = "edit.comment";
     public static final String UPPER = "edit.upper";
@@ -105,6 +106,7 @@ public final class Keymap {
         def(COMMIT, "실행", "커밋 (수동 커밋일 때)", "", e);
         def(ROLLBACK, "실행", "롤백 (수동 커밋일 때)", "", e);
         def(COMPLETE, "편집", "자동완성", "ctrl SPACE", e);
+        def(COMPLETE2, "편집", "자동완성 (두 번째 키)", "ctrl shift SPACE", e);
         def(FORMAT, "편집", "SQL 정렬 (선택 영역 또는 현재 문장)", "ctrl shift F", e);
         def(COMMENT, "편집", "줄 주석 켜기/끄기", "ctrl SLASH", e);
         def(UPPER, "편집", "대문자로", "ctrl shift U", e);

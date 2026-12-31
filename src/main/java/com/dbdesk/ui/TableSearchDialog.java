@@ -2,6 +2,7 @@ package com.dbdesk.ui;
 
 import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.MetaService;
+import com.dbdesk.core.NameMatch;
 import com.dbdesk.core.TableInfo;
 
 import javax.swing.BorderFactory;
@@ -26,7 +27,6 @@ import java.awt.event.MouseEvent;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 
 /** 테이블 찾기 (Ctrl+N): 이름 또는 코멘트로 찾는다. */
 public class TableSearchDialog extends JDialog {
@@ -147,14 +147,17 @@ public class TableSearchDialog extends JDialog {
     }
 
     private void refill() {
-        String q = field.getText().trim().toLowerCase(Locale.ROOT);
+        NameMatch q = new NameMatch(field.getText());
         List<TableInfo> prefix = new ArrayList<>();
+        List<TableInfo> loose = new ArrayList<>(); // _ 를 빼고 보면 시작하는 것
         List<TableInfo> contains = new ArrayList<>();
         for (TableInfo t : tables) {
-            String n = t.name.toLowerCase(Locale.ROOT);
-            if (q.isEmpty() || n.startsWith(q)) prefix.add(t);
-            else if (n.contains(q) || t.comment.toLowerCase(Locale.ROOT).contains(q)) contains.add(t);
+            int rank = q.name(t.name);
+            if (rank == NameMatch.STARTS) prefix.add(t);
+            else if (rank == NameMatch.STARTS_LOOSE) loose.add(t);
+            else if (q.matches(t.name, t.comment)) contains.add(t);
         }
+        prefix.addAll(loose);
         int max = 1000;
         List<TableInfo> shown = new ArrayList<>(prefix.subList(0, Math.min(max, prefix.size())));
         shown.addAll(contains.subList(0, Math.min(max - shown.size(), contains.size())));

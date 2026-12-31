@@ -250,6 +250,15 @@ public class ConsolePanel extends JPanel {
         ac.setParameterAssistanceEnabled(false);
         ac.install(editor);
         autoCompletion = ac;
+        // 한글을 치던 중(조합 중)이면 그 글자를 먼저 확정한 뒤 찾는다
+        javax.swing.Action open = editor.getActionMap().get("AutoComplete");
+        editor.getActionMap().put("AutoComplete", new javax.swing.AbstractAction() {
+            @Override
+            public void actionPerformed(java.awt.event.ActionEvent e) {
+                if (editor.finishComposing()) SwingUtilities.invokeLater(() -> open.actionPerformed(e));
+                else open.actionPerformed(e);
+            }
+        });
 
         // ---- 찾기 줄
         findField.putClientProperty("JTextField.placeholderText", "찾기 (↓·Enter 다음, ↑ 이전)");
@@ -399,10 +408,12 @@ public class ConsolePanel extends JPanel {
     /** 단축키를 (다시) 건다. 설정에서 단축키를 바꾸면 다시 불린다. */
     private void bindKeys() {
         Map<String, Runnable> ed = new LinkedHashMap<>();
-        ed.put(Keymap.COMPLETE, () -> {
+        Runnable complete = () -> {
             javax.swing.Action a = editor.getActionMap().get("AutoComplete");
             if (a != null) a.actionPerformed(new java.awt.event.ActionEvent(editor, 0, null));
-        });
+        };
+        ed.put(Keymap.COMPLETE, complete);
+        ed.put(Keymap.COMPLETE2, complete);
         ed.put(Keymap.FORMAT, this::formatSql);
         ed.put(Keymap.COMMENT, () -> editor.toggleComment(SqlComments.lineMarker(info.type)));
         ed.put(Keymap.UPPER, () -> changeCase(true));

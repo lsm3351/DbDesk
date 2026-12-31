@@ -3,6 +3,7 @@ package com.dbdesk.ui;
 import com.dbdesk.core.ColumnInfo;
 import com.dbdesk.core.ConnectionInfo;
 import com.dbdesk.core.MetaService;
+import com.dbdesk.core.NameMatch;
 import com.dbdesk.core.TableInfo;
 
 import javax.swing.BorderFactory;
@@ -29,7 +30,6 @@ import java.awt.event.MouseEvent;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
-import java.util.Locale;
 
 /** 왼쪽 DB 트리: 접속 → 스키마 → 테이블/뷰 → 컬럼. 펼칠 때 백그라운드로 읽는다. */
 public class DbTreePanel extends JPanel {
@@ -396,9 +396,9 @@ public class DbTreePanel extends JPanel {
 
     private void fillFolder(DefaultMutableTreeNode f, FolderData fd) {
         f.removeAllChildren();
-        String q = filter.getText().trim().toLowerCase(Locale.ROOT);
+        NameMatch q = new NameMatch(filter.getText());
         for (TableInfo t : fd.all) {
-            if (!q.isEmpty() && !t.name.toLowerCase(Locale.ROOT).contains(q) && !t.comment.toLowerCase(Locale.ROOT).contains(q)) continue;
+            if (!q.matches(t.name, t.comment)) continue;
             DefaultMutableTreeNode tn = new DefaultMutableTreeNode(new TableData(fd.ci, t));
             tn.add(placeholder());
             f.add(tn);

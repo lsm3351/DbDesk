@@ -1,7 +1,6 @@
 package com.dbdesk.ui;
 
 import java.util.List;
-import java.util.Locale;
 
 /** 자체 시험(SelfTest)에서 패키지 안 기능을 부르기 위한 창구. */
 public final class TestAccess {
@@ -146,6 +145,11 @@ public final class TestAccess {
     }
 
     public static int match(String name, String entered) {
-        return SqlCompletionProvider.match(name, "", entered, entered.toLowerCase(Locale.ROOT), false);
+        return match(name, "", entered);
+    }
+
+    /** 자동완성에서 이 이름(코멘트)이 나오는지: 0 안 나옴, 클수록 위. */
+    public static int match(String name, String comment, String entered) {
+        return new SqlCompletionProvider.Matcher(entered, entered.chars().anyMatch(c -> c > 127)).rank(name, comment);
     }
 }

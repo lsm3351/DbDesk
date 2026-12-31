@@ -3,6 +3,7 @@ package com.dbdesk.ui;
 import com.dbdesk.core.ColumnInfo;
 import com.dbdesk.core.DbType;
 import com.dbdesk.core.MetaService;
+import com.dbdesk.core.NameMatch;
 import com.dbdesk.core.SqlTables;
 import com.dbdesk.core.TableInfo;
 
@@ -50,7 +51,6 @@ import java.awt.event.WindowEvent;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.function.IntConsumer;
 
 /** F2: 커서 위치의 테이블/컬럼 정보 (스키마, 코멘트, 컬럼 목록) 를 띄우는 작은 창. */
@@ -271,12 +271,12 @@ final class ObjectInfoPopup {
         filter.putClientProperty("JTextField.placeholderText", "컬럼 이름/코멘트로 거르기 (↑↓ 이동, Esc 닫기)");
         filter.getDocument().addDocumentListener(new DocumentListener() {
             private void apply() {
-                String q = filter.getText().trim().toLowerCase(Locale.ROOT);
-                sorter.setRowFilter(q.isEmpty() ? null : new javax.swing.RowFilter<Model, Integer>() {
+                NameMatch q = new NameMatch(filter.getText());
+                sorter.setRowFilter(filter.getText().isBlank() ? null : new javax.swing.RowFilter<Model, Integer>() {
                     @Override
                     public boolean include(Entry<? extends Model, ? extends Integer> e) {
                         ColumnInfo c = model.cols.get(e.getIdentifier());
-                        return c.name.toLowerCase(Locale.ROOT).contains(q) || c.comment.toLowerCase(Locale.ROOT).contains(q);
+                        return q.matches(c.name, c.comment);
                     }
                 });
                 if (table.getRowCount() > 0) selectCell(table, 0);

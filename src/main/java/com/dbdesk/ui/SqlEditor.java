@@ -48,6 +48,7 @@ public class SqlEditor extends RSyntaxTextArea {
     private Object blockTag;
     private Runnable modeListener = () -> { };
     private SqlMarks marks;
+    private boolean composing;           // 입력기가 글자를 조합하는 중
 
     public SqlEditor(int rows, int cols) {
         super(rows, cols);
@@ -739,8 +740,20 @@ public class SqlEditor extends RSyntaxTextArea {
         return false;
     }
 
+    /** 한글 등을 조합하던 중이면 그 글자를 확정하게 하고 true. 확정된 글자는 다음 이벤트로 들어온다. */
+    boolean finishComposing() {
+        java.awt.im.InputContext ic = composing ? getInputContext() : null;
+        if (ic == null) return false;
+        ic.endComposition();
+        return true;
+    }
+
     @Override
     protected void processInputMethodEvent(InputMethodEvent e) {
+        if (e.getID() == InputMethodEvent.INPUT_METHOD_TEXT_CHANGED) {
+            AttributedCharacterIterator t = e.getText();
+            composing = t != null && t.getEndIndex() - t.getBeginIndex() > e.getCommittedCharacterCount();
+        }
         if (block && e.getID() == InputMethodEvent.INPUT_METHOD_TEXT_CHANGED) {
             // 한글 등 입력기: 조합이 끝난 글자만 사각형에 넣는다
             int committed = e.getCommittedCharacterCount();
