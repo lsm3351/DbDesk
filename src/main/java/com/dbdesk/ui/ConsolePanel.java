@@ -130,6 +130,7 @@ public class ConsolePanel extends JPanel {
     final SqlEditor editor = new SqlEditor(20, 80);
     private SqlMarks marks;
     private SqlColors colors;
+    private FieldHints hints;
     /** 검사할 때 쓸 이름 찾기. 접속을 바꾸면 새로 만든다. */
     private NameLookup names;
     /** 스키마를 바꾸는 문장을 직접 실행해, 지금 어느 스키마인지 확신할 수 없는지. */
@@ -240,6 +241,8 @@ public class ConsolePanel extends JPanel {
             }
         });
         names = lookup();
+        hints = new FieldHints(editor, () -> this.info.type,
+                () -> this.info.needsPasswordPrompt() ? null : names.hints(currentSchema(), schemaUnsure));
 
         SqlCompletionProvider provider = new SqlCompletionProvider(this);
         AutoCompletion ac = new AutoCompletion(provider);
@@ -402,7 +405,10 @@ public class ConsolePanel extends JPanel {
     }
 
     private NameLookup lookup() {
-        return new NameLookup(meta, Ui.BG, () -> SwingUtilities.invokeLater(marks::loaded), () -> !loading.isEmpty());
+        return new NameLookup(meta, Ui.BG, () -> SwingUtilities.invokeLater(() -> {
+            marks.loaded();
+            hints.refresh();
+        }), () -> !loading.isEmpty());
     }
 
     /** 단축키를 (다시) 건다. 설정에서 단축키를 바꾸면 다시 불린다. */
@@ -850,6 +856,7 @@ public class ConsolePanel extends JPanel {
         rememberFile();
         names = lookup();
         marks.forget();
+        hints.refresh();
         colors.refresh();
         autoCommit = ci.autoCommit;
         autoCommitBox.setSelected(autoCommit);
@@ -906,6 +913,7 @@ public class ConsolePanel extends JPanel {
             }
             fillSchemaBox(list, target);
             marks.refresh(); // 이제 테이블 이름을 확인할 수 있다
+            hints.refresh();
         }, err -> log("스키마 목록을 읽지 못했습니다: " + Ui.message(err), Ui.danger()));
     }
 
@@ -947,7 +955,10 @@ public class ConsolePanel extends JPanel {
                 rememberFile();
                 session++;
                 schemaUnsure = false;
-                SwingUtilities.invokeLater(marks::forget);
+                SwingUtilities.invokeLater(() -> {
+                    marks.forget();
+                    hints.refresh();
+                });
                 log("스키마 변경: " + s, null);
             } catch (SQLException e) {
                 log("스키마 변경 실패: " + Ui.message(e), Ui.danger());
@@ -1951,6 +1962,7 @@ public class ConsolePanel extends JPanel {
         Keymap.removeListener(keymapListener);
         autosave.stop();
         marks.close();
+        hints.close();
         saveFile();
         runTimer.stop();
         // 해제하지 않으면 메인 창이 자동완성을 통해 이 콘솔과 조회 결과를 계속 붙들고 있다
@@ -2125,6 +2137,7 @@ public class ConsolePanel extends JPanel {
         Themes.styleEditor(editor);
         marks.recolor();
         colors.refresh();
+        hints.refresh();
         marks.refresh();
         log.setFont(Themes.editorFont().deriveFont((float) Math.max(11, Settings.editorFontSize - 1)));
         for (ResultPanel rp : results) rp.commentsReady(); // 헤더 회색 다시 계산

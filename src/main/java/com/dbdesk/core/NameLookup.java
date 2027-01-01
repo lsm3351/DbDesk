@@ -77,6 +77,11 @@ public final class NameLookup {
         return new View(schema, anywhere, ask);
     }
 
+    /** 줄 옆에 보여 줄 코멘트 찾기. */
+    public SqlHints.Lookup hints(String schema, boolean anywhere) {
+        return new View(schema, anywhere, true);
+    }
+
     private void want(String key, Load l) {
         synchronized (lock) {
             if (System.currentTimeMillis() < restUntil || wanted.size() >= 50) return;
@@ -114,7 +119,7 @@ public final class NameLookup {
         }
     }
 
-    private final class View implements SqlChecker.Names {
+    private final class View implements SqlChecker.Names, SqlHints.Lookup {
         final String current;
         final boolean anywhere;
         final boolean ask;
@@ -187,6 +192,28 @@ public final class NameLookup {
             Set<String> out = new HashSet<>();
             for (ColumnInfo c : l) out.add(c.name.toUpperCase(Locale.ROOT));
             return out;
+        }
+
+        @Override
+        public TableInfo info(String schema, String name) {
+            if (schema == null && anywhere) return null;
+            String s = schema(schema);
+            if (s == null || s.isEmpty()) return null;
+            TableInfo t = find(s, name);
+            if (t != null) return t;
+            List<String> all = meta.cachedSchemas();
+            if (ask && !meta.hasTables(s) && all != null && all.contains(s)) want("t:" + s, () -> meta.tables(s));
+            return schema == null && db == DbType.POSTGRESQL && !s.equals("public") ? info("public", name) : null;
+        }
+
+        @Override
+        public List<ColumnInfo> columnInfos(String schema, String name) {
+            if (columns(schema, name) != null) {
+                String[] key = columnKey(schema, name);
+                return meta.cachedColumns(key[0], key[1]);
+            }
+            boolean pub = schema == null && !anywhere && db == DbType.POSTGRESQL && !"public".equals(current);
+            return pub && find("public", name) != null ? columnInfos("public", name) : null;
         }
 
         @Override

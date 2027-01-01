@@ -48,12 +48,23 @@ public class SqlEditor extends RSyntaxTextArea {
     private Object blockTag;
     private Runnable modeListener = () -> { };
     private SqlMarks marks;
+    private FieldHints hints;
     private boolean composing;           // 입력기가 글자를 조합하는 중
 
     public SqlEditor(int rows, int cols) {
         super(rows, cols);
         enableEvents(java.awt.AWTEvent.MOUSE_EVENT_MASK | java.awt.AWTEvent.MOUSE_MOTION_EVENT_MASK
                 | java.awt.AWTEvent.KEY_EVENT_MASK | java.awt.AWTEvent.INPUT_METHOD_EVENT_MASK);
+    }
+
+    void setHints(FieldHints h) {
+        hints = h;
+    }
+
+    @Override
+    protected void paintComponent(Graphics g) {
+        super.paintComponent(g);
+        if (hints != null) hints.paint((Graphics2D) g);
     }
 
     void setMarks(SqlMarks m) {
@@ -71,6 +82,7 @@ public class SqlEditor extends RSyntaxTextArea {
         } catch (BadLocationException ignored) {
             // 무시
         }
+        if (msg == null && hints != null) msg = hints.tip(e);
         if (msg == null) return super.getToolTipText(e);
         String s = msg.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>");
         return msg.length() > 90 ? "<html><div width='520'>" + s + "</div></html>" : "<html>" + s + "</html>";

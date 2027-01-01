@@ -129,6 +129,11 @@ public final class Themes {
         FlatLaf.updateUI();
     }
 
+    /** 에디터 줄 오른쪽 필드 코멘트의 색 (진짜 주석과 구별되게 초록). */
+    static Color hintColor() {
+        return new Color(Ui.dark() ? 0x629755 : 0x4F8A5B);
+    }
+
     public static Font editorFont() {
         return new Font(Settings.editorFont, Font.PLAIN, Settings.editorFontSize);
     }

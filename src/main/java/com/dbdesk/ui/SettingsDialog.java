@@ -41,6 +41,11 @@ public class SettingsDialog extends JDialog {
 
         JCheckBox check = new JCheckBox("입력 중 SQL 오류 표시 (빨간 밑줄)", Settings.sqlCheck);
 
+        String[] hintValues = {Settings.HINTS_STATEMENT, Settings.HINTS_LINE, Settings.HINTS_OFF};
+        JComboBox<String> hints = new JComboBox<>(new String[]{"커서가 있는 문장", "커서가 있는 줄만", "끄기"});
+        hints.setToolTipText("SQL 오른쪽에 필드와 테이블 코멘트를 보여 줍니다. 글에는 들어가지 않습니다.");
+        hints.setSelectedIndex(Math.max(0, java.util.Arrays.asList(hintValues).indexOf(Settings.fieldHints)));
+
         JPanel form = new JPanel(new GridBagLayout());
         form.setBorder(BorderFactory.createEmptyBorder(12, 14, 6, 14));
         int r = 0;
@@ -49,6 +54,7 @@ public class SettingsDialog extends JDialog {
         row(form, r++, "", hint("한글이 깨져 보이면 D2Coding, 나눔고딕코딩 또는 Monospaced 를 고르세요."));
         row(form, r++, "글꼴 크기", size);
         row(form, r++, "한 번에 가져올 행", page);
+        row(form, r++, "필드 코멘트 보기", hints);
         row(form, r++, "", blank);
         row(form, r++, "", noWhere);
         row(form, r++, "", check);
@@ -69,6 +75,7 @@ public class SettingsDialog extends JDialog {
             Settings.blankLineDelimiter = blank.isSelected();
             Settings.confirmNoWhere = noWhere.isSelected();
             Settings.sqlCheck = check.isSelected();
+            Settings.fieldHints = hintValues[hints.getSelectedIndex()];
             Settings.save();
             dispose();
             frame.applySettings(themeChanged);

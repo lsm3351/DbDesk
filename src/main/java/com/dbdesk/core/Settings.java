@@ -23,6 +23,11 @@ public final class Settings {
     public static boolean confirmNoWhere = true;
     /** 입력 중에 SQL 을 검사해 틀린 곳에 빨간 밑줄을 긋는다. */
     public static boolean sqlCheck = true;
+    /** 줄 오른쪽에 필드 코멘트 보기: 커서가 있는 문장 / 커서가 있는 줄만 / 끄기. */
+    public static final String HINTS_STATEMENT = "statement";
+    public static final String HINTS_LINE = "line";
+    public static final String HINTS_OFF = "off";
+    public static String fieldHints = HINTS_STATEMENT;
     public static String windowBounds = "";
     public static int treeWidth = 300;
     /** Files 패널에 붙인 폴더들. */
@@ -57,6 +62,7 @@ public final class Settings {
         blankLineDelimiter = Boolean.parseBoolean(p.getProperty("blankLineDelimiter", "true"));
         confirmNoWhere = Boolean.parseBoolean(p.getProperty("confirmNoWhere", "true"));
         sqlCheck = Boolean.parseBoolean(p.getProperty("sqlCheck", "true"));
+        fieldHints = p.getProperty("fieldHints", HINTS_STATEMENT);
         windowBounds = p.getProperty("windowBounds", "");
         treeWidth = parse(p.getProperty("treeWidth"), 300);
         filesSplit = parse(p.getProperty("filesSplit"), -1);
@@ -79,6 +85,7 @@ public final class Settings {
         p.setProperty("blankLineDelimiter", String.valueOf(blankLineDelimiter));
         p.setProperty("confirmNoWhere", String.valueOf(confirmNoWhere));
         p.setProperty("sqlCheck", String.valueOf(sqlCheck));
+        p.setProperty("fieldHints", fieldHints);
         p.setProperty("windowBounds", windowBounds);
         p.setProperty("treeWidth", String.valueOf(treeWidth));
         p.setProperty("filesSplit", String.valueOf(filesSplit));

@@ -1,10 +1,13 @@
 package com.dbdesk;
 
+import com.dbdesk.core.ColumnInfo;
 import com.dbdesk.core.DbType;
 import com.dbdesk.core.SqlChecker;
 import com.dbdesk.core.SqlColorizer;
 import com.dbdesk.core.SqlErrors;
+import com.dbdesk.core.SqlHints;
 import com.dbdesk.core.SqlSplitter;
+import com.dbdesk.core.TableInfo;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -91,6 +94,7 @@ class CheckerTest {
         messages();
         errors();
         colors();
+        hints();
     }
 
     private static final DbType[] ALL = {DbType.ORACLE, DbType.MARIADB, DbType.POSTGRESQL};
@@ -336,6 +340,73 @@ class CheckerTest {
             }
             SelfTest.check(t + " 빠진 단어 없음", "", rest.append(all.substring(end)).toString().replaceAll("[^A-Za-z0-9가-힣]", ""));
         }
+    }
+
+    // ------------------------------------------------------------------ 줄 옆 코멘트
+
+    private static final String[] COMMENTED = {
+            "EMP: 사원: ID*=사번 ENAME=이름 DEPTNO=부서번호 SAL=급여 MEMO= TYPE=구분",
+            "DEPT: 부서: DEPTNO*=부서_번호 DNAME=부서명 LOC=위치",
+            "LOGS: : ID=순번 NO=", "EMP_OLD: 퇴사자: ID=옛_사번 ENAME=옛_이름"};
+
+    private static final SqlHints.Lookup LOOKUP = new SqlHints.Lookup() {
+        private String[] find(String name) {
+            for (String t : COMMENTED) if (t.substring(0, t.indexOf(':')).equalsIgnoreCase(name)) return t.split(": ?", 3);
+            return null;
+        }
+
+        public TableInfo info(String schema, String name) {
+            String[] t = find(name);
+            return t == null ? null : new TableInfo("HR", t[0], "TABLE", t[1]);
+        }
+
+        public List<ColumnInfo> columnInfos(String schema, String name) {
+            String[] t = find(name);
+            if (t == null) return null;
+            List<ColumnInfo> out = new ArrayList<>();
+            for (String c : t[2].split(" ")) {
+                String[] p = c.split("=", 2);
+                out.add(new ColumnInfo(p[0].replace("*", ""), "INT", 0, 0, true, p[0].endsWith("*"), p[1].replace('_', ' ')));
+            }
+            return out;
+        }
+    };
+
+    /** want: 줄마다 "줄번호 글" 을 | 로. */
+    private static void hint(DbType t, String sql, String want) {
+        List<String> got = new ArrayList<>();
+        for (SqlSplitter.Stmt s : SqlSplitter.split(sql, t, true)) {
+            for (java.util.Map.Entry<Integer, String> e : SqlHints.byLine(sql, SqlHints.find(s, t, LOOKUP)).entrySet()) {
+                got.add((sql.substring(0, e.getKey()).split("\n", -1).length) + " " + e.getValue());
+            }
+        }
+        SelfTest.check(t + " 코멘트: " + sql, want, String.join("|", got));
+    }
+
+    private static void hints() {
+        for (DbType t : ALL) {
+            hint(t, "select id\n     , ename\n  from emp", "1 사번|2 이름|3 사원 [PK(ID)]");
+            hint(t, "select id\n       ename\nfrom emp", "1 사번|2 이름|3 사원 [PK(ID)]"); // 쉼표를 빠뜨려도
+            hint(t, "select e.id, e.ename from emp e where e.id = 1", "1 id: 사번, ename: 이름, emp: 사원 [PK(ID)]");
+            hint(t, "update hr.emp\nset sal = 1 /* 비용 */\n  , memo = 'x'\nwhere id = 1", "1 사원 [PK(ID)]|2 급여|4 사번");
+            hint(t, "insert into emp (\n  id\n, ename\n)\nselect id\n, ename\nfrom emp_old", "1 사원 [PK(ID)]|2 사번|3 이름|5 옛 사번|6 옛 이름|7 퇴사자");
+            hint(t, "select id from emp\nunion all\nselect id from emp_old", "1 id: 사번, emp: 사원 [PK(ID)]|3 id: 옛 사번, emp_old: 퇴사자");
+            hint(t, "select a.deptno\n, b.deptno\n, count(*) sal\nfrom emp a, dept b\nwhere a.deptno = b.deptno", "1 부서번호|2 부서 번호|4 emp: 사원 [PK(ID)], dept: 부서 [PK(DEPTNO)]|5 deptno: 부서번호, deptno: 부서 번호");
+            hint(t, "select dname\nfrom dept d\nwhere exists (select 1 from emp e\n  where e.deptno = d.deptno\n  and loc = 'x')", "1 부서명|2 부서 [PK(DEPTNO)]|3 사원 [PK(ID)]|4 deptno: 부서번호, deptno: 부서 번호|5 위치");
+            hint(t, "select x.ename\n, total\nfrom (\nselect ename, sum(sal) total\nfrom emp group by ename) x", "1 이름|4 ename: 이름, sal: 급여|5 emp: 사원 [PK(ID)], ename: 이름");
+            hint(t, "with w as (\nselect id from emp)\nselect w.id from w", "2 id: 사번, emp: 사원 [PK(ID)]|3 사번");
+            hint(t, "select id -- 사번\n, sal -- 금액\nfrom emp -- 사원", "2 급여"); // 이미 적혀 있는 코멘트는 빼고
+            hint(t, "select type\n, left(ename, 1)\n, 'ename'\nfrom emp", "1 구분|2 이름|4 사원 [PK(ID)]");
+            hint(t, "select e.id as ename\nfrom emp e", "1 사번|2 사원 [PK(ID)]"); // 별칭은 컬럼이 아니다
+            hint(t, "select d.ename\nfrom dept d, emp e", "2 dept: 부서 [PK(DEPTNO)], emp: 사원 [PK(ID)]"); // 그 테이블에 없는 컬럼
+            hint(t, "select id, no\nfrom logs", "1 순번"); // 코멘트가 없는 것
+            hint(t, "create table emp (\nid int)", "");
+            hint(t, "select nope from nowhere", "");
+        }
+        hint(DbType.MARIADB, "update call_center.EMP\nset SAL=#{amt}  /* 비용 */\n  , `ename`= 'batch'\nwhere id = 1", "1 사원 [PK(ID)]|2 급여|3 이름|4 사번");
+        hint(DbType.MARIADB, "insert into emp (id) values (1)\non duplicate key update sal = 1", "1 emp: 사원 [PK(ID)], id: 사번|2 급여");
+        hint(DbType.ORACLE, "select \"ID\"\nfrom emp e, dept d\nwhere e.deptno = d.deptno(+)", "1 사번|2 emp: 사원 [PK(ID)], dept: 부서 [PK(DEPTNO)]|3 deptno: 부서번호, deptno: 부서 번호");
+        hint(DbType.ORACLE, "merge into emp e using dept d\non (e.deptno = d.deptno)\nwhen matched then update set e.sal = 1", "1 emp: 사원 [PK(ID)], dept: 부서 [PK(DEPTNO)]|2 deptno: 부서번호, deptno: 부서 번호|3 급여");
     }
 
     // ------------------------------------------------------------------ 실행 오류 위치
